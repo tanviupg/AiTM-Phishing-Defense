@@ -11,9 +11,19 @@ Provides a lightweight, zero-dependency SQLite repository for:
 
 import json
 import sqlite3
+import uuid
 from datetime import datetime, timezone
+import hmac
 from pathlib import Path
 from typing import Any, Optional
+
+from module3_hardening.auth_security import (
+    auth_session_expiry,
+    generate_auth_token,
+    hash_auth_token,
+    hash_password,
+    verify_password,
+)
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "aitm_sentinel.db"
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -129,6 +139,48 @@ def init_db() -> None:
         )
     """)
 
+    # 7. Authentication users table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auth_users (
+            user_id TEXT PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'user',
+            created_at TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+
+    # 8. Authentication sessions table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            session_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            token_hash TEXT UNIQUE NOT NULL,
+            csrf_token_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT,
+            FOREIGN KEY (user_id) REFERENCES auth_users(user_id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auth_login_throttle (
+            source_key TEXT NOT NULL,
+            username_key TEXT NOT NULL,
+            failures INTEGER NOT NULL,
+            window_started TEXT NOT NULL,
+            blocked_until TEXT,
+            PRIMARY KEY (source_key, username_key)
+        )
+    """)
+
+    # Migrate databases created before revocation timestamps were tracked.
+    session_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(auth_sessions)")}
+    if "revoked_at" not in session_columns:
+        cursor.execute("ALTER TABLE auth_sessions ADD COLUMN revoked_at TEXT")
+
     conn.commit()
 
     # Pre-populate detection rules if table is empty
@@ -167,6 +219,252 @@ def init_db() -> None:
         conn.commit()
 
     conn.close()
+
+
+def create_auth_user(username: str, password: str) -> dict[str, Any]:
+    """Create an account and return its safe public fields.
+
+    Raises ``ValueError`` for empty fields or a username that already exists.
+    """
+    if not isinstance(username, str) or not username.strip():
+        raise ValueError("username and password are required")
+    if not isinstance(password, str) or not password:
+        raise ValueError("username and password are required")
+
+    normalized_username = username.strip()
+    user = {
+        "user_id": str(uuid.uuid4()),
+        "username": normalized_username,
+        "role": "user",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "is_active": True,
+    }
+    password_hash = hash_password(password)
+    conn = get_db_connection()
+    try:
+        conn.execute(
+            """INSERT INTO auth_users (user_id, username, password_hash, role, created_at, is_active)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (user["user_id"], user["username"], password_hash, user["role"], user["created_at"], 1),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        raise ValueError("username already exists") from exc
+    finally:
+        conn.close()
+    return user
+
+
+def authenticate_user(username: str, password: str) -> Optional[dict[str, Any]]:
+    """Authenticate credentials, returning safe account fields or ``None``."""
+    if not isinstance(username, str) or not isinstance(password, str):
+        return None
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            "SELECT user_id, username, password_hash, role, created_at, is_active "
+            "FROM auth_users WHERE username = ?",
+            (username.strip(),),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    # Verify even inactive users' passwords before returning the same failure result.
+    if row is None:
+        return None
+    if not verify_password(password, row["password_hash"]) or not row["is_active"]:
+        return None
+    return {
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "role": row["role"],
+        "created_at": row["created_at"],
+        "is_active": bool(row["is_active"]),
+    }
+
+
+def login_is_throttled(source_ip: str, username: str, threshold: int = 5, cooldown_seconds: int = 300,
+                       window_seconds: int = 600, now: Optional[datetime] = None) -> bool:
+    """Atomically inspect a source/username throttle record in shared SQLite storage."""
+    now = now or datetime.now(timezone.utc)
+    source_key = hash_auth_token((source_ip or "unknown").strip())
+    username_key = hash_auth_token((username or "").strip().casefold())
+    now_text = now.isoformat()
+    conn = get_db_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM auth_login_throttle WHERE source_key=? AND username_key=?",
+                           (source_key, username_key)).fetchone()
+        if row and row["blocked_until"] and datetime.fromisoformat(row["blocked_until"]) > now:
+            conn.commit()
+            return True
+        if row and row["blocked_until"]:
+            conn.execute("DELETE FROM auth_login_throttle WHERE source_key=? AND username_key=?", (source_key, username_key))
+        conn.commit()
+        return False
+    finally:
+        conn.close()
+
+
+def record_login_failure(source_ip: str, username: str, threshold: int = 5, cooldown_seconds: int = 300,
+                         window_seconds: int = 600, now: Optional[datetime] = None) -> None:
+    """Record a failed attempt with an atomic bounded cooldown (never a permanent lock)."""
+    from datetime import timedelta
+    now = now or datetime.now(timezone.utc)
+    source_key = hash_auth_token((source_ip or "unknown").strip())
+    username_key = hash_auth_token((username or "").strip().casefold())
+    conn = get_db_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM auth_login_throttle WHERE source_key=? AND username_key=?",
+                           (source_key, username_key)).fetchone()
+        if row and row["blocked_until"] and datetime.fromisoformat(row["blocked_until"]) > now:
+            conn.commit()
+            return
+        started = datetime.fromisoformat(row["window_started"]) if row else now
+        failures = row["failures"] if row and now - started <= timedelta(seconds=window_seconds) else 0
+        started = started if failures else now
+        failures += 1
+        blocked = (now + timedelta(seconds=cooldown_seconds)).isoformat() if failures >= threshold else None
+        conn.execute("""INSERT INTO auth_login_throttle(source_key,username_key,failures,window_started,blocked_until)
+            VALUES(?,?,?,?,?) ON CONFLICT(source_key,username_key) DO UPDATE SET
+            failures=excluded.failures,window_started=excluded.window_started,blocked_until=excluded.blocked_until""",
+            (source_key, username_key, failures, started.isoformat(), blocked))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def clear_login_failures(source_ip: str, username: str) -> None:
+    source_key = hash_auth_token((source_ip or "unknown").strip())
+    username_key = hash_auth_token((username or "").strip().casefold())
+    conn = get_db_connection()
+    try:
+        conn.execute("DELETE FROM auth_login_throttle WHERE source_key=? AND username_key=?", (source_key, username_key))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def create_auth_session(user_id: str, lifetime_seconds: int = 3600) -> Optional[dict[str, str]]:
+    """Create a session for an active user and return its raw tokens once.
+
+    Returns ``None`` when the user does not exist or is inactive.
+    """
+    now = datetime.now(timezone.utc)
+    expires_at = auth_session_expiry(now, lifetime_seconds)
+    session_token = generate_auth_token()
+    csrf_token = generate_auth_token()
+    session_id = str(uuid.uuid4())
+    conn = get_db_connection()
+    try:
+        user = conn.execute(
+            "SELECT user_id FROM auth_users WHERE user_id = ? AND is_active = 1", (user_id,)
+        ).fetchone()
+        if user is None:
+            return None
+        conn.execute(
+            """INSERT INTO auth_sessions
+               (session_id, user_id, token_hash, csrf_token_hash, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                session_id,
+                user_id,
+                hash_auth_token(session_token),
+                hash_auth_token(csrf_token),
+                now.isoformat(),
+                expires_at.isoformat(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "session_id": session_id,
+        "session_token": session_token,
+        "csrf_token": csrf_token,
+        "created_at": now.isoformat(),
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+def validate_auth_session(session_token: str) -> Optional[dict[str, Any]]:
+    """Return safe user data for a valid, unexpired, unrevoked session."""
+    if not isinstance(session_token, str) or not session_token:
+        return None
+    token_hash = hash_auth_token(session_token)
+    now = datetime.now(timezone.utc)
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            """SELECT u.user_id, u.username, u.role, u.created_at, u.is_active,
+                      s.expires_at, s.revoked_at
+               FROM auth_sessions AS s JOIN auth_users AS u ON u.user_id = s.user_id
+               WHERE s.token_hash = ?""",
+            (token_hash,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None or not row["is_active"] or row["revoked_at"] is not None:
+        return None
+    try:
+        expiry = datetime.fromisoformat(row["expires_at"])
+        if expiry.tzinfo is None or expiry <= now:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return {
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "role": row["role"],
+        "created_at": row["created_at"],
+        "is_active": bool(row["is_active"]),
+    }
+
+
+def revoke_auth_session(session_token: str) -> bool:
+    """Revoke a session by its raw token; return whether a session was revoked."""
+    if not isinstance(session_token, str) or not session_token:
+        return False
+    conn = get_db_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+            (datetime.now(timezone.utc).isoformat(), hash_auth_token(session_token)),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+def verify_auth_csrf(session_token: str, csrf_token: str) -> bool:
+    """Verify a CSRF token for a live session using constant-time comparison."""
+    if not isinstance(session_token, str) or not session_token:
+        return False
+    if not isinstance(csrf_token, str) or not csrf_token:
+        return False
+    token_hash = hash_auth_token(session_token)
+    csrf_hash = hash_auth_token(csrf_token)
+    now = datetime.now(timezone.utc)
+    conn = get_db_connection()
+    try:
+        row = conn.execute(
+            """SELECT s.csrf_token_hash, s.expires_at, s.revoked_at, u.is_active
+               FROM auth_sessions AS s JOIN auth_users AS u ON u.user_id = s.user_id
+               WHERE s.token_hash = ?""",
+            (token_hash,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None or not row["is_active"] or row["revoked_at"] is not None:
+        return False
+    try:
+        expiry = datetime.fromisoformat(row["expires_at"])
+    except (TypeError, ValueError):
+        return False
+    return expiry.tzinfo is not None and expiry > now and hmac.compare_digest(csrf_hash, row["csrf_token_hash"])
 
 
 def record_event(event_dict: dict[str, Any], severity: str = "Low") -> None:

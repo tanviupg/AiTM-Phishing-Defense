@@ -197,3 +197,13 @@ python module3_hardening/api.py
 | `GET` | `/api/defense/origin-binding` | Returns technical explanation of FIDO2 origin-binding mechanics. |
 | `GET` | `/api/defense/token-binding` | Returns technical explanation of DPoP and mTLS token binding. |
 | `GET` | `/api/defense/health` | Health check endpoint. |
+
+## Authentication transport configuration
+
+The API defaults to production mode. Production startup requires `AITM_PUBLIC_ORIGIN` to be the exact externally visible `https://` origin (for example `https://sentinel.example`). Plain HTTP requests receive a 308 redirect to that configured origin, and HSTS is sent only on HTTPS responses. Authentication cookies always use `Secure` in production.
+
+For local development only, explicitly set `AITM_ENV=development`; this permits HTTP and omits HSTS and the `Secure` cookie flag. Local login Origin checks use the configured `AITM_PUBLIC_ORIGIN`, or `http://localhost:8000` when omitted.
+
+When terminating TLS at a reverse proxy, configure the proxy to overwrite forwarded headers and set `AITM_TRUSTED_PROXY_HOSTS` to the exact proxy IPs/CIDRs accepted by Uvicorn. The application does not use forwarded headers to decide whether a request is secure. The proxy must pass trusted scheme information through Uvicorn's proxy-header support, and must not be directly reachable by untrusted clients. Alternatively terminate TLS directly at the application server. Never set the trusted proxy list to `*`.
+
+Login throttling is stored in the shared SQLite database, keyed by hashed source address and normalized username. Defaults are five failures within ten minutes followed by a five-minute cooldown; adjust with `AITM_LOGIN_FAILURE_LIMIT` and `AITM_LOGIN_COOLDOWN_SECONDS`. All workers must use the same durable SQLite file on storage with SQLite locking semantics.

@@ -14,6 +14,7 @@ Exposes endpoints for the entire 8-Screen Web SOC Architecture:
 import sys
 from typing import Any, Optional
 import json
+import os
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -22,8 +23,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 try:
-    from fastapi import FastAPI, HTTPException, Body, Query
-    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi import FastAPI, HTTPException, Body, Query, Depends, Request
     from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
     FASTAPI_AVAILABLE = True
 except ImportError:
@@ -37,6 +37,9 @@ from module3_hardening.database import (
     record_session, revoke_session_db, verify_session_access,
     reset_test_data, init_db
 )
+from module3_hardening.database import (authenticate_user, create_auth_session,
+    validate_auth_session, revoke_auth_session, verify_auth_csrf,
+    login_is_throttled, record_login_failure, clear_login_failures)
 from module3_hardening.training_quiz import LESSONS, QUIZ_QUESTIONS, evaluate_quiz_submission
 from module3_hardening.lab_scenarios import LAB_SCENARIOS, list_scenarios, run_lab_scenario
 
@@ -80,20 +83,124 @@ def get_auth_methods_matrix() -> list[dict[str, Any]]:
 
 
 if FASTAPI_AVAILABLE:
+    AUTH_COOKIE = "aitm_auth_session"
+    CSRF_COOKIE = "aitm_csrf_token"
+    CSRF_HEADER = "X-CSRF-Token"
+    AUTH_SESSION_SECONDS = 3600
+    AUTH_ENV = os.environ.get("AITM_ENV", "production").strip().lower()
+    DEVELOPMENT_MODE = AUTH_ENV in {"development", "dev", "local"}
+    PUBLIC_ORIGIN = os.environ.get("AITM_PUBLIC_ORIGIN", "").rstrip("/")
+    if DEVELOPMENT_MODE:
+        PUBLIC_ORIGIN = PUBLIC_ORIGIN or "http://localhost:8000"
+    elif not PUBLIC_ORIGIN.startswith("https://"):
+        raise RuntimeError("Production requires AITM_PUBLIC_ORIGIN set to the trusted https:// application origin")
+    LOGIN_FAILURE_LIMIT = int(os.environ.get("AITM_LOGIN_FAILURE_LIMIT", "5"))
+    LOGIN_COOLDOWN_SECONDS = int(os.environ.get("AITM_LOGIN_COOLDOWN_SECONDS", "300"))
+
+    def require_auth_session(request: Request) -> dict[str, Any]:
+        token = request.cookies.get(AUTH_COOKIE)
+        user = validate_auth_session(token) if token else None
+        if user is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        request.state.auth_token = token
+        return user
+
     app = FastAPI(
         title="AiTM Sentinel - Defensive Detection & Response Platform",
         description="Comprehensive REST API for DeepCytes Fellowship Track H (Adversary-in-the-Middle Phishing Defense)",
         version="2.0.0",
     )
 
-    # Enable CORS for local React/Vite development (default Vite port 5173 / Next.js 3000)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    @app.middleware("http")
+    async def authentication_and_csrf_middleware(request: Request, call_next):
+        path = request.url.path
+        if not DEVELOPMENT_MODE and request.url.scheme != "https":
+            from fastapi.responses import RedirectResponse
+            target = PUBLIC_ORIGIN + request.url.path
+            if request.url.query:
+                target += "?" + request.url.query
+            return RedirectResponse(target, status_code=308)
+        public = path in {"/api/defense/health", "/api/auth/login", "/login"}
+        if not public:
+            token = request.cookies.get(AUTH_COOKIE)
+            user = validate_auth_session(token) if token else None
+            if user is None:
+                if path.startswith("/api/"):
+                    return JSONResponse({"detail": "Authentication required"}, status_code=401)
+                if path == "/":
+                    from fastapi.responses import RedirectResponse
+                    return RedirectResponse("/login", status_code=303)
+            else:
+                request.state.auth_token = token
+                if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                    csrf = request.headers.get(CSRF_HEADER)
+                    if not verify_auth_csrf(token, csrf or ""):
+                        return JSONResponse({"detail": "CSRF token missing or invalid"}, status_code=403)
+        response = await call_next(request)
+        if not DEVELOPMENT_MODE and request.url.scheme == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return response
+
+    @app.post("/api/auth/login")
+    def login(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
+        origin = request.headers.get("origin")
+        if (not origin and not DEVELOPMENT_MODE) or (origin and origin.rstrip("/") != PUBLIC_ORIGIN):
+            raise HTTPException(status_code=403, detail="Login origin rejected")
+        username = payload.get("username")
+        password = payload.get("password")
+        source_ip = request.client.host if request.client else "unknown"
+        if login_is_throttled(source_ip, username if isinstance(username, str) else "", LOGIN_FAILURE_LIMIT, LOGIN_COOLDOWN_SECONDS):
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+        user = authenticate_user(username, password)
+        if user is None:
+            record_login_failure(source_ip, username if isinstance(username, str) else "", LOGIN_FAILURE_LIMIT, LOGIN_COOLDOWN_SECONDS)
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+        clear_login_failures(source_ip, username)
+        session = create_auth_session(user["user_id"], AUTH_SESSION_SECONDS)
+        if session is None:
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+        is_https = not DEVELOPMENT_MODE
+        response = JSONResponse({"user": user})
+        response.set_cookie(AUTH_COOKIE, session["session_token"], httponly=True,
+            secure=is_https, samesite="lax", path="/", max_age=AUTH_SESSION_SECONDS)
+        response.set_cookie(CSRF_COOKIE, session["csrf_token"], httponly=False,
+            secure=is_https, samesite="lax", path="/", max_age=AUTH_SESSION_SECONDS)
+        return response
+
+    @app.post("/api/auth/logout", dependencies=[Depends(require_auth_session)])
+    def logout(request: Request) -> JSONResponse:
+        token = request.cookies.get(AUTH_COOKIE)
+        if token:
+            revoke_auth_session(token)
+        response = JSONResponse({"status": "logged_out"})
+        is_https = not DEVELOPMENT_MODE
+        response.delete_cookie(AUTH_COOKIE, path="/", secure=is_https,
+            httponly=True, samesite="lax")
+        response.delete_cookie(CSRF_COOKIE, path="/", secure=is_https,
+            httponly=False, samesite="lax")
+        return response
+
+    @app.get("/api/auth/csrf")
+    def get_csrf_token(request: Request) -> dict[str, str]:
+        token = request.cookies.get(AUTH_COOKIE)
+        csrf = request.cookies.get(CSRF_COOKIE)
+        if not token or not csrf or not verify_auth_csrf(token, csrf):
+            raise HTTPException(status_code=401, detail="Authentication required")
+        return {"csrf_token": csrf}
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page() -> HTMLResponse:
+        return HTMLResponse("""<!doctype html><html><meta charset='utf-8'><title>AiTM Sentinel Login</title>
+<body style='font:16px sans-serif;max-width:360px;margin:10vh auto'><h1>AiTM Sentinel</h1>
+<form id='f'><label>Username <input name='username' required></label><p><label>Password <input name='password' type='password' required></label></p>
+<button>Sign in</button><p id='e' role='alert'></p></form><script>
+f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(f));const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});if(r.ok)location.href='/';else document.getElementById('e').textContent='Sign-in failed.'};
+</script></body></html>""")
+
+
+# Dashboard and API use the same origin.
+# CORS is unnecessary for the current deployment.
+
 
     # =========================================================================
     # SYSTEM & DASHBOARD UI ROOT
@@ -114,7 +221,7 @@ if FASTAPI_AVAILABLE:
             "module_4": "Frontend Ready (Consumes /api/v1/* endpoints)",
         }
 
-    @app.get("/", response_class=HTMLResponse)
+    @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth_session)])
     def get_dashboard() -> HTMLResponse:
         """Serves the interactive SOC Detection & Hardening Web UI."""
         dashboard_path = Path(__file__).parent / "static" / "dashboard.html"
@@ -126,7 +233,7 @@ if FASTAPI_AVAILABLE:
     # SCREEN 01: COMMAND CENTRE (/api/v1/dashboard/summary)
     # =========================================================================
 
-    @app.get("/api/v1/dashboard/summary")
+    @app.get("/api/v1/dashboard/summary", dependencies=[Depends(require_auth_session)])
     def get_dashboard_summary() -> dict[str, Any]:
         """
         Screen 01: Command Centre summary metrics.
@@ -198,12 +305,12 @@ if FASTAPI_AVAILABLE:
     # SCREEN 02: DETECTION LAB (/api/v1/lab/*)
     # =========================================================================
 
-    @app.get("/api/v1/lab/scenarios")
+    @app.get("/api/v1/lab/scenarios", dependencies=[Depends(require_auth_session)])
     def get_lab_scenarios() -> list[dict[str, Any]]:
         """Screen 02: List all 6 controlled test scenarios."""
         return list_scenarios()
 
-    @app.post("/api/v1/lab/scenarios/{scenario_id}/run")
+    @app.post("/api/v1/lab/scenarios/{scenario_id}/run", dependencies=[Depends(require_auth_session)])
     def execute_lab_scenario(scenario_id: str) -> dict[str, Any]:
         """
         Screen 02: Run a controlled lab scenario end-to-end:
@@ -223,7 +330,7 @@ if FASTAPI_AVAILABLE:
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Scenario execution error: {str(e)}")
 
-    @app.post("/api/v1/lab/reset")
+    @app.post("/api/v1/lab/reset", dependencies=[Depends(require_auth_session)])
     def reset_lab_telemetry() -> dict[str, Any]:
         """Screen 02: Resets isolated lab database to clean baseline."""
         return reset_test_data()
@@ -232,7 +339,7 @@ if FASTAPI_AVAILABLE:
     # SCREEN 03: EVENT EXPLORER (/api/v1/events)
     # =========================================================================
 
-    @app.get("/api/v1/events")
+    @app.get("/api/v1/events", dependencies=[Depends(require_auth_session)])
     def get_explorer_events(
         severity: Optional[str] = None,
         scenario: Optional[str] = None,
@@ -290,7 +397,7 @@ if FASTAPI_AVAILABLE:
     # SCREEN 04: INCIDENT INVESTIGATION (/api/v1/incidents/*)
     # =========================================================================
 
-    @app.get("/api/v1/incidents")
+    @app.get("/api/v1/incidents", dependencies=[Depends(require_auth_session)])
     def list_incidents(status: Optional[str] = None) -> list[dict[str, Any]]:
         """Screen 04: List all flagged security incidents."""
         conn = get_db_connection()
@@ -311,7 +418,7 @@ if FASTAPI_AVAILABLE:
             results.append(d)
         return results
 
-    @app.get("/api/v1/incidents/{incident_id}")
+    @app.get("/api/v1/incidents/{incident_id}", dependencies=[Depends(require_auth_session)])
     def get_incident_details(incident_id: str) -> dict[str, Any]:
         """Screen 04: Retrieve deep incident triage details, signals, formula breakdown, and timeline."""
         conn = get_db_connection()
@@ -360,7 +467,7 @@ if FASTAPI_AVAILABLE:
         conn.close()
         return incident
 
-    @app.patch("/api/v1/incidents/{incident_id}/status")
+    @app.patch("/api/v1/incidents/{incident_id}/status", dependencies=[Depends(require_auth_session)])
     def update_incident_status(incident_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Screen 04: Update incident triage status (Open, Investigating, Contained, Resolved)."""
         new_status = payload.get("status")
@@ -375,7 +482,7 @@ if FASTAPI_AVAILABLE:
         conn.close()
         return {"incident_id": incident_id, "new_status": new_status, "updated_at": now_iso}
 
-    @app.get("/api/v1/incidents/{incident_id}/export", response_class=PlainTextResponse)
+    @app.get("/api/v1/incidents/{incident_id}/export", response_class=PlainTextResponse, dependencies=[Depends(require_auth_session)])
     def export_incident_dossier(incident_id: str) -> str:
         """Screen 04: Exports a ready-to-print Markdown Forensic Incident Dossier for SOC handoff."""
         details = get_incident_details(incident_id)
@@ -427,7 +534,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
     # SCREEN 05: SESSION MANAGEMENT & CONTAINMENT (/api/v1/sessions/*)
     # =========================================================================
 
-    @app.get("/api/v1/sessions")
+    @app.get("/api/v1/sessions", dependencies=[Depends(require_auth_session)])
     def list_sessions(status: Optional[str] = None) -> list[dict[str, Any]]:
         """Screen 05: List synthetic sessions and their active/revoked states."""
         conn = get_db_connection()
@@ -440,7 +547,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         conn.close()
         return rows
 
-    @app.post("/api/v1/sessions/{session_id}/revoke")
+    @app.post("/api/v1/sessions/{session_id}/revoke", dependencies=[Depends(require_auth_session)])
     def revoke_session_endpoint(session_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
         """
         Screen 05: Revoke synthetic session token.
@@ -449,7 +556,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         performed_by = payload.get("performed_by", "SOC-Analyst")
         return revoke_session_db(session_id, performed_by=performed_by)
 
-    @app.post("/api/v1/sessions/{session_id}/test_access")
+    @app.post("/api/v1/sessions/{session_id}/test_access", dependencies=[Depends(require_auth_session)])
     def test_session_access_endpoint(session_id: str) -> dict[str, Any]:
         """
         Screen 05: Attempts a simulated client request with the session_id.
@@ -457,7 +564,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         """
         return verify_session_access(session_id)
 
-    @app.get("/api/v1/containment/audit")
+    @app.get("/api/v1/containment/audit", dependencies=[Depends(require_auth_session)])
     def get_containment_audit() -> list[dict[str, Any]]:
         """Screen 05: Retrieve containment audit trail log."""
         conn = get_db_connection()
@@ -471,7 +578,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
     # SCREEN 06: DETECTION RULES (/api/v1/rules/*)
     # =========================================================================
 
-    @app.get("/api/v1/rules")
+    @app.get("/api/v1/rules", dependencies=[Depends(require_auth_session)])
     def get_detection_rules() -> list[dict[str, Any]]:
         """Screen 06: List all configurable detection rules (DET-001 to DET-005)."""
         conn = get_db_connection()
@@ -481,7 +588,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         conn.close()
         return rows
 
-    @app.patch("/api/v1/rules/{rule_id}")
+    @app.patch("/api/v1/rules/{rule_id}", dependencies=[Depends(require_auth_session)])
     def update_detection_rule(rule_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Screen 06: Update detection rule enabled state or weight threshold."""
         conn = get_db_connection()
@@ -505,7 +612,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
     # SCREEN 07: SECURITY HARDENING CHECKLIST (/api/v1/hardening/checklist/*)
     # =========================================================================
 
-    @app.get("/api/v1/hardening/checklist")
+    @app.get("/api/v1/hardening/checklist", dependencies=[Depends(require_auth_session)])
     def get_hardening_checklist_db() -> list[dict[str, Any]]:
         """Screen 07: Retrieve the machine-readable CISA / NIST hardening checklist."""
         conn = get_db_connection()
@@ -515,7 +622,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         conn.close()
         return rows
 
-    @app.patch("/api/v1/hardening/checklist/{item_id}")
+    @app.patch("/api/v1/hardening/checklist/{item_id}", dependencies=[Depends(require_auth_session)])
     def update_checklist_item_status(item_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Screen 07: Update checklist item status ('Not assessed', 'In progress', 'Verified', 'Not applicable')."""
         new_status = payload.get("status")
@@ -542,7 +649,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
     # SCREEN 08: USER TRAINING & INTERACTIVE QUIZ (/api/v1/training/*)
     # =========================================================================
 
-    @app.get("/api/v1/training/modules")
+    @app.get("/api/v1/training/modules", dependencies=[Depends(require_auth_session)])
     def get_training_modules() -> dict[str, Any]:
         """Screen 08: Retrieve the 3 educational lessons and quiz question set."""
         # Strip correct_index from questions when serving to client to prevent inspection cheating
@@ -561,7 +668,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
             "passing_threshold_pct": 75.0,
         }
 
-    @app.post("/api/v1/training/quiz/verify")
+    @app.post("/api/v1/training/quiz/verify", dependencies=[Depends(require_auth_session)])
     def verify_training_quiz(submission: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """
         Screen 08: Evaluates submitted quiz answers.
@@ -575,7 +682,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
     # BACKWARD-COMPATIBLE PIPELINE & DEFENSE ENDPOINTS
     # =========================================================================
 
-    @app.post("/api/pipeline/evaluate")
+    @app.post("/api/pipeline/evaluate", dependencies=[Depends(require_auth_session)])
     def evaluate_pipeline(event: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """
         Runs the end-to-end pipeline:
@@ -610,7 +717,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-    @app.post("/api/defense/recommendations")
+    @app.post("/api/defense/recommendations", dependencies=[Depends(require_auth_session)])
     def generate_recommendations(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Consumes Module 2 detection output and returns structured defense recommendations."""
         try:
@@ -619,7 +726,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-    @app.get("/api/defense/recommendations/{risk_level}")
+    @app.get("/api/defense/recommendations/{risk_level}", dependencies=[Depends(require_auth_session)])
     def get_recommendations_by_tier(risk_level: str) -> dict[str, Any]:
         """Quick endpoint to retrieve recommendations for a given tier (LOW, MEDIUM, HIGH)."""
         norm = risk_level.strip().upper()
@@ -631,7 +738,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         plan = engine.evaluate_risk_level("HIGH" if norm == "CRITICAL" else norm)
         return plan.to_dict()
 
-    @app.get("/api/defense/checklist")
+    @app.get("/api/defense/checklist", dependencies=[Depends(require_auth_session)])
     def get_legacy_checklist(priority: Optional[str] = None, category: Optional[str] = None) -> dict[str, Any]:
         """Retrieve legacy checklist."""
         data = checklist.to_dict()
@@ -643,17 +750,17 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         data["checklist"] = items
         return data
 
-    @app.get("/api/defense/auth-methods")
+    @app.get("/api/defense/auth-methods", dependencies=[Depends(require_auth_session)])
     def get_auth_methods() -> list[dict[str, Any]]:
         """Retrieve comparison matrix of authentication factors and their AiTM resistance."""
         return [p.to_dict() for p in kb.get_all_profiles()]
 
-    @app.get("/api/defense/origin-binding")
+    @app.get("/api/defense/origin-binding", dependencies=[Depends(require_auth_session)])
     def get_origin_binding_explanation() -> dict[str, Any]:
         """Deep technical explanation of FIDO2 / WebAuthn origin-binding security invariants."""
         return kb.explain_origin_binding()
 
-    @app.get("/api/defense/token-binding")
+    @app.get("/api/defense/token-binding", dependencies=[Depends(require_auth_session)])
     def get_token_binding_explanation() -> dict[str, Any]:
         """Technical explanation of Cryptographic Token Binding (OAuth 2.0 DPoP / mTLS)."""
         return kb.explain_token_binding()
@@ -667,7 +774,9 @@ def run_standalone_server(host: str = "127.0.0.1", port: int = 8000) -> None:
 
     import uvicorn
     print(f"Starting Module 3 Defense & Hardening API at http://{host}:{port}")
-    uvicorn.run(app, host=host, port=port)
+    proxy_hosts = os.environ.get("AITM_TRUSTED_PROXY_HOSTS", "")
+    uvicorn.run(app, host=host, port=port, proxy_headers=bool(proxy_hosts),
+                forwarded_allow_ips=proxy_hosts if proxy_hosts else "")
 
 
 if __name__ == "__main__":
