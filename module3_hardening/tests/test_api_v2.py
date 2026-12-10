@@ -15,6 +15,8 @@ if str(ROOT_DIR) not in sys.path:
 from fastapi.testclient import TestClient
 from module3_hardening.api import app
 from module3_hardening.database import init_db, reset_test_data
+from module3_hardening.database import create_auth_user
+import uuid
 
 client = TestClient(app)
 
@@ -23,7 +25,16 @@ client = TestClient(app)
 def setup_clean_db():
     """Ensure clean database state before each test."""
     init_db()
+    username = f"api-test-{uuid.uuid4().hex}"
+    create_auth_user(username, "test-password")
+    login = client.post("/api/auth/login", json={"username": username, "password": "test-password"})
+    assert login.status_code == 200
+    csrf = client.get("/api/auth/csrf")
+    assert csrf.status_code == 200
+    client.headers.update({"X-CSRF-Token": csrf.json()["csrf_token"]})
     yield
+    client.headers.pop("X-CSRF-Token", None)
+    client.cookies.clear()
 
 
 def test_api_health():
