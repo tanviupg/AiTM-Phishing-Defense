@@ -2,5 +2,29 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
-.env
+.env*
+*.env
+secrets/
 *.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+logs/
+*.tmp
+*.bak
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Per-run synthetic event output; keep generated data out of release commits.
+/module1_aitm_poc/events/sample_events_*.json
+/module1_aitm_poc/events/live_intercepted_event_*.json
+
+# Ignore nested backup repository
+/AiTM-Phishing-Defense/

@@ -2,7 +2,7 @@
 Authentication Defense Knowledge Base (Module 3).
 Provides comprehensive technical analyses of authentication mechanisms,
 explaining their vulnerabilities to Adversary-in-the-Middle (AiTM) reverse-proxy attacks
-and detailing why FIDO2/WebAuthn origin-binding provides mathematical immunity to credential theft.
+and describing the phishing resistance and limitations of FIDO2/WebAuthn origin binding.
 """
 
 from typing import Any, Optional
@@ -46,19 +46,19 @@ class AuthDefenseKnowledgeBase:
 
     def explain_origin_binding(self) -> dict[str, Any]:
         """
-        Returns a concise, deep technical explanation of why FIDO2 / WebAuthn origin binding
-        makes AiTM reverse-proxy attacks mathematically impossible.
+        Returns an educational explanation of WebAuthn's origin-bound resistance to
+        classic real-time credential relay and its limitations.
         """
         return {
             "title": "Why FIDO2 / WebAuthn Origin Binding Resists AiTM Phishing",
             "executive_summary": (
                 "Conventional MFA authenticates the user to whatever server the browser is connected to "
                 "(which is the attacker's reverse proxy in an AiTM attack). "
-                "In contrast, FIDO2 / WebAuthn cryptographically binds the authentication assertion "
-                "to the browser-verified Fully Qualified Domain Name (FQDN) in the address bar. "
-                "Because an attacker cannot obtain a trusted TLS certificate for the real domain on their proxy, "
-                "the browser sends the attacker's domain in clientDataJSON, causing the genuine IdP to reject "
-                "the signature, or causing the browser to abort before the authenticator ever signs."
+                "When correctly implemented, FIDO2 / WebAuthn associates an authentication assertion with "
+                "the relying party and browser-verified origin. A lookalike proxy origin generally cannot "
+                "obtain an assertion for the legitimate service's relying party ID, providing strong resistance "
+                "to classic real-time credential relay. This does not eliminate endpoint compromise, malware, "
+                "theft of an already authenticated session, or other post-authentication attacks."
             ),
             "protocol_breakdown": [
                 {
@@ -95,9 +95,9 @@ class AuthDefenseKnowledgeBase:
                     "actor": "Victim's Web Browser Kernel",
                     "description": (
                         "The browser validates that rpId ('login.microsoft.com') is a registrable domain suffix of "
-                        "the current origin ('evil-login.com'). Because 'evil-login.com' does not match or terminate in "
-                        "'login.microsoft.com', the browser raises a SecurityError and TERMINATES the request immediately. "
-                        "The user's security key or biometric sensor is NEVER even touched."
+                        "the current origin ('evil-login.com'). Because the unrelated origin is not valid for "
+                        "'login.microsoft.com', the browser raises a SecurityError and refuses to produce an "
+                        "assertion for that relying party."
                     ),
                 },
                 {
@@ -106,32 +106,32 @@ class AuthDefenseKnowledgeBase:
                     "actor": "Legitimate IdP",
                     "description": (
                         "Even if an attacker configured the proxy to advertise rpId='evil-login.com', the authenticator "
-                        "signs clientDataJSON with origin='https://evil-login.com'. When the proxy relays this assertion "
-                        "to login.microsoft.com, the genuine IdP checks the origin field in clientDataJSON. "
-                        "Because 'https://evil-login.com' != 'https://login.microsoft.com', the genuine IdP immediately "
-                        "rejects the assertion as invalid."
+                        "creates an assertion for the proxy's relying party, that assertion is not valid for the "
+                        "legitimate service's relying party. The service must verify the challenge, origin, and "
+                        "assertion before accepting authentication."
                     ),
                 },
             ],
             "key_takeaway": (
-                "Passkeys and FIDO2 eliminate shared secrets (passwords) and relayable tokens (OTPs). "
-                "Authentication is tied to public-key cryptography where the private key never leaves the hardware/TPM, "
-                "and signatures are mathematically invalid for any domain other than the genuine service."
+                "WebAuthn provides strong origin-bound resistance to credential phishing when the browser, "
+                "authenticator, and relying party are correctly configured. It does not by itself protect "
+                "already-issued sessions or compromised endpoints; post-authentication session protection "
+                "requires separate controls."
             ),
         }
 
     def explain_token_binding(self) -> dict[str, Any]:
         """
-        Returns technical explanation of Cryptographic Token Binding (DPoP / mTLS)
-        and how it neutralizes stolen session tokens.
+        Returns educational information about sender-constrained OAuth tokens.
         """
         return {
-            "title": "Cryptographic Token Binding: Neutralizing Stolen Session Cookies",
+            "title": "Sender-Constrained OAuth Tokens and Replay Risk",
             "executive_summary": (
-                "AiTM attacks succeed because standard HTTP session cookies and OAuth bearer tokens "
-                "are 'bearer' instruments: anyone who presents them (including an attacker who intercepted "
-                "them via a reverse proxy) is granted full access. Token Binding converts bearer tokens into "
-                "Proof-of-Possession (PoP) tokens, binding them to a client-side private key."
+                "Some OAuth deployments can constrain access-token use to a client key using mechanisms such "
+                "as DPoP or mTLS. A resource server that correctly validates the proof and token binding can "
+                "reject use without the required key. These mechanisms do not automatically protect generic "
+                "HTTP session cookies or eliminate endpoint compromise and post-authentication attacks; "
+                "they are not implemented by this application."
             ),
             "mechanisms": [
                 {
@@ -143,8 +143,8 @@ class AuthDefenseKnowledgeBase:
                         "the client's public key."
                     ),
                     "aitm_neutralization": (
-                        "If an AiTM proxy steals the access token, the attacker cannot replay it from their own machine "
-                        "because they lack the client's non-exportable private key required to generate valid DPoP proof headers."
+                        "When the resource server validates the DPoP proof and token binding, possession of the "
+                        "access token alone is insufficient without the corresponding private key."
                     ),
                 },
                 {
@@ -155,8 +155,8 @@ class AuthDefenseKnowledgeBase:
                         "The resource server verifies that the TLS connection client certificate matches the cnf claim."
                     ),
                     "aitm_neutralization": (
-                        "The attacker's server connects to the IdP over a separate TLS session with a different or missing "
-                        "client certificate, causing the IdP to reject token issuance or the API to reject replayed requests."
+                        "When the IdP and resource server enforce the certificate-to-token binding, a request made "
+                        "without the bound client certificate is rejected."
                     ),
                 },
             ],
@@ -287,11 +287,11 @@ class AuthDefenseKnowledgeBase:
                 resistance_rating=AuthResistanceRating.PHISHING_RESISTANT,
                 nist_aal_level="NIST AAL3",
                 mechanism_summary="Dedicated hardware cryptographic token communicating via USB, NFC, or BLE (CTAP2/WebAuthn).",
-                aitm_failure_mechanism=None,  # Immune to AiTM reverse proxy relay
+                aitm_failure_mechanism=None,
                 aitm_resistance_explanation=(
-                    "IMMUNE TO AiTM PHISHING. The browser kernel injects the verified TLS origin (e.g. evil-proxy.com) "
-                    "into clientDataJSON and signs it with the key pair registered only for the genuine domain (e.g. login.microsoft.com). "
-                    "Signature validation fails at the IdP, or the browser aborts before signing due to rpId mismatch."
+                    "WebAuthn origin binding provides strong resistance to classic AiTM credential relay when the "
+                    "browser and relying party are correctly configured. A mismatched relying party ID is rejected; "
+                    "this does not protect an already authenticated session or a compromised endpoint."
                 ),
                 origin_bound=True,
                 requires_user_presence=True,
@@ -306,8 +306,8 @@ class AuthDefenseKnowledgeBase:
                 mechanism_summary="Platform authenticator integrated into OS hardware security module (TPM / Secure Enclave).",
                 aitm_failure_mechanism=None,
                 aitm_resistance_explanation=(
-                    "IMMUNE TO AiTM PHISHING. Cryptographic private keys are non-exportable from device hardware and "
-                    "strictly origin-bound via the WebAuthn standard."
+                    "WebAuthn origin binding provides strong resistance to classic credential relay. Device key "
+                    "protection and session security still depend on the authenticator, platform, and deployment."
                 ),
                 origin_bound=True,
                 requires_user_presence=True,
@@ -322,8 +322,8 @@ class AuthDefenseKnowledgeBase:
                 mechanism_summary="WebAuthn credential backed by end-to-end encrypted cloud keychain synchronized across user devices.",
                 aitm_failure_mechanism=None,
                 aitm_resistance_explanation=(
-                    "IMMUNE TO AiTM PHISHING. Full WebAuthn origin-binding protection applies regardless of keychain synchronization. "
-                    "An attacker proxy cannot solicit or replay the cryptographic assertion."
+                    "WebAuthn origin binding provides strong resistance to classic credential relay. Syncing a "
+                    "credential does not remove origin checks, but does not prevent every endpoint or session attack."
                 ),
                 origin_bound=True,
                 requires_user_presence=True,
@@ -338,9 +338,9 @@ class AuthDefenseKnowledgeBase:
                 mechanism_summary="Application-layer cryptographic binding tying access/refresh tokens to a client-held private key.",
                 aitm_failure_mechanism=None,
                 aitm_resistance_explanation=(
-                    "IMMUNE TO TOKEN THEFT REPLAY. Even if an AiTM proxy steals the access token string from HTTP traffic, "
-                    "the attacker cannot use it from their command-and-control server because every API call requires "
-                    "a newly signed DPoP proof from the genuine client's non-exportable private key."
+                    "When correctly integrated, a resource server can reject access-token use without a valid DPoP "
+                    "proof from the bound key. This applies to supported OAuth tokens, does not automatically protect "
+                    "generic session cookies, and does not eliminate endpoint or post-authentication attacks."
                 ),
                 origin_bound=True,
                 requires_user_presence=False,
@@ -355,9 +355,9 @@ class AuthDefenseKnowledgeBase:
                 mechanism_summary="X.509 client certificate authentication during TLS handshake backed by smart card or PKI.",
                 aitm_failure_mechanism=None,
                 aitm_resistance_explanation=(
-                    "IMMUNE TO AiTM PHISHING. The TLS handshake requires mutual proof of client private key possession. "
-                    "The reverse proxy terminates the user TLS connection and cannot impersonate the client's mTLS certificate "
-                    "against the upstream IdP."
+                    "When the IdP and resource server correctly enforce certificate-bound authentication or tokens, "
+                    "a proxy without the bound client key cannot satisfy that check. This does not eliminate endpoint "
+                    "compromise or other post-authentication attacks."
                 ),
                 origin_bound=True,
                 requires_user_presence=True,

@@ -74,6 +74,17 @@ class TestAuthDefenseKnowledgeBase(unittest.TestCase):
         self.assertIn("origin", doc_str)
         self.assertIn("rpId", doc_str)
         self.assertIn("SecurityError", doc_str)
+        self.assertIn("already-issued sessions", doc_str)
+        self.assertIn("endpoint compromise", doc_str)
+        self.assertNotIn("mathematically impossible", doc_str)
+
+        for method_type in (
+            AuthMethodType.FIDO2_SECURITY_KEY,
+            AuthMethodType.PASSKEY_DEVICE_BOUND,
+            AuthMethodType.PASSKEY_SYNCED,
+        ):
+            profile = self.kb.get_profile(method_type)
+            self.assertNotIn("immune to", profile.aitm_resistance_explanation.lower())
 
     def test_token_binding_technical_explanation(self) -> None:
         doc = self.kb.explain_token_binding()

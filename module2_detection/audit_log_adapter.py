@@ -1,8 +1,6 @@
 """
-Read-Only Identity Provider (IdP) Audit Log Adapter (Module 2 Extension).
-Enables the AiTM detection engine to ingest real-world sign-in audit logs
-from authorized identity providers (Microsoft Entra ID, Okta, Google Workspace) in read-only mode.
-Demonstrates genuine industrial integration without requiring live network interception of real users.
+Local file adapter for synthetic IdP-style audit fixtures (Module 2 Extension).
+It performs no network access and is not a supported integration for real identity providers.
 """
 
 import json
@@ -11,6 +9,8 @@ from typing import Any, Optional
 from module2_detection.detector import AiTMDetector
 from module2_detection.session_tracker import SessionTracker
 from module2_detection.tls_analyzer import TLSAnalyzer
+from integration.event_validation import validate_event
+from module3_hardening.event_ingestion import process_synthetic_event
 
 
 class IdPAuditLogAdapter:
@@ -26,15 +26,18 @@ class IdPAuditLogAdapter:
 
     def parse_entra_id_log(self, record: dict[str, Any]) -> dict[str, Any]:
         """
-        Maps a Microsoft Entra ID (Azure AD) sign-in log entry to the AiTM event schema.
-        Handles fields: id, createdDateTime, ipAddress, location, deviceDetail, status, tokenBindingStatus.
+        Maps a synthetic Entra-shaped fixture record to the shared event schema.
         """
+        if not isinstance(record, dict):
+            raise ValueError("Synthetic audit record must be an object")
         session_id = record.get("id", "ENTRA-UNKNOWN")
         timestamp = record.get("createdDateTime", "")
         status = record.get("status", {})
+        device_detail = record.get("deviceDetail", {})
+        if not isinstance(status, dict) or not isinstance(device_detail, dict):
+            raise ValueError("Synthetic audit status and deviceDetail fields must be objects")
         auth_result = "success" if status.get("errorCode", 0) == 0 else "failure"
 
-        device_detail = record.get("deviceDetail", {})
         device_id = device_detail.get("deviceId", "UNKNOWN-DEVICE")
         client_platform = (device_detail.get("operatingSystem") or "unknown").lower()
 
@@ -51,7 +54,7 @@ class IdPAuditLogAdapter:
         if not device_detail.get("isCompliant", True) and "phish" in "".join(redirect_chain):
             tls_anomaly = True
 
-        return {
+        event = {
             "session_id": session_id,
             "timestamp": timestamp,
             "auth_result": auth_result,
@@ -64,11 +67,13 @@ class IdPAuditLogAdapter:
             "scenario": "suspicious_simulation" if tls_anomaly or redirect_count > 2 else "normal",
             "client_platform": client_platform,
             "token_binding_status": token_binding,
-            "user_principal_name": record.get("userPrincipalName", "user@domain.com"),
+            "user_alias": record.get("userPrincipalName", "synthetic-user@lab.local"),
         }
+        validate_event(event)
+        return event
 
     def ingest_entra_id_file(self, file_path: Path) -> list[dict[str, Any]]:
-        """Reads a file containing Entra ID JSON audit log records and returns normalized events."""
+        """Reads a local file of synthetic Entra-shaped records."""
         with open(file_path, "r", encoding="utf-8") as f:
             records = json.load(f)
 
@@ -86,16 +91,21 @@ class IdPAuditLogAdapter:
         results: list[dict[str, Any]] = []
 
         for ev in events:
-            det_res = self.detector.analyze_event_composite(
+            processing_result = process_synthetic_event(
                 ev,
+                detector=self.detector,
                 session_tracker=self.session_tracker,
                 tls_analyzer=self.tls_analyzer,
+                persist=True,
             )
             results.append({
                 "original_session_id": ev["session_id"],
-                "user": ev["user_principal_name"],
-                "normalized_event": ev,
-                "detection": det_res,
+                "user": ev["user_alias"],
+                "normalized_event": processing_result["event"],
+                "detection": processing_result["detection"],
+                "risk": processing_result["risk"],
+                "incident_id": processing_result["incident_id"],
+                "event_persisted": processing_result["event_persisted"],
             })
 
         return results

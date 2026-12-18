@@ -13,10 +13,15 @@ Exposes endpoints for the entire 8-Screen Web SOC Architecture:
 
 import sys
 from typing import Any, Optional
+from contextlib import asynccontextmanager
 import json
 import os
+import ipaddress
+import logging
+import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -35,13 +40,18 @@ from module3_hardening.auth_defense import AuthDefenseKnowledgeBase
 from module3_hardening.database import (
     get_db_connection, record_event, record_incident,
     record_session, revoke_session_db, verify_session_access,
-    reset_test_data, init_db
+    reset_test_data, init_db, get_detection_rule_configuration
 )
 from module3_hardening.database import (authenticate_user, create_auth_session,
     validate_auth_session, revoke_auth_session, verify_auth_csrf,
     login_is_throttled, record_login_failure, clear_login_failures)
 from module3_hardening.training_quiz import LESSONS, QUIZ_QUESTIONS, evaluate_quiz_submission
 from module3_hardening.lab_scenarios import LAB_SCENARIOS, list_scenarios, run_lab_scenario
+from module3_hardening.event_ingestion import (
+    ingest_synthetic_event,
+    process_synthetic_event,
+)
+from integration.event_validation import get_field_provenance, get_signal_provenance
 
 # Optional imports from Module 2 for unified pipeline evaluation
 try:
@@ -88,14 +98,47 @@ if FASTAPI_AVAILABLE:
     CSRF_HEADER = "X-CSRF-Token"
     AUTH_SESSION_SECONDS = 3600
     AUTH_ENV = os.environ.get("AITM_ENV", "production").strip().lower()
+    if AUTH_ENV not in {"production", "prod", "development", "dev", "local"}:
+        raise RuntimeError("AITM_ENV must be production or development")
     DEVELOPMENT_MODE = AUTH_ENV in {"development", "dev", "local"}
     PUBLIC_ORIGIN = os.environ.get("AITM_PUBLIC_ORIGIN", "").rstrip("/")
+    DEVELOPMENT_ORIGIN_DEFAULTED = DEVELOPMENT_MODE and not PUBLIC_ORIGIN
     if DEVELOPMENT_MODE:
         PUBLIC_ORIGIN = PUBLIC_ORIGIN or "http://localhost:8000"
-    elif not PUBLIC_ORIGIN.startswith("https://"):
-        raise RuntimeError("Production requires AITM_PUBLIC_ORIGIN set to the trusted https:// application origin")
+    else:
+        parsed_origin = urlsplit(PUBLIC_ORIGIN)
+        try:
+            parsed_origin.port
+        except ValueError as exc:
+            raise RuntimeError("AITM_PUBLIC_ORIGIN must be a valid HTTPS origin") from exc
+        if (
+            parsed_origin.scheme != "https"
+            or not parsed_origin.hostname
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or parsed_origin.path not in ("", "/")
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            raise RuntimeError(
+                "Production requires AITM_PUBLIC_ORIGIN set to the trusted https:// application origin"
+            )
     LOGIN_FAILURE_LIMIT = int(os.environ.get("AITM_LOGIN_FAILURE_LIMIT", "5"))
     LOGIN_COOLDOWN_SECONDS = int(os.environ.get("AITM_LOGIN_COOLDOWN_SECONDS", "300"))
+    if LOGIN_FAILURE_LIMIT < 1 or LOGIN_COOLDOWN_SECONDS < 1:
+        raise RuntimeError("Login throttling limits must be positive integers")
+
+    def require_operator(request: Request) -> dict[str, Any]:
+        user = require_auth_session(request)
+        if user.get("role") not in {"operator", "admin"}:
+            raise HTTPException(status_code=403, detail="Operator role required")
+        return user
+
+    def require_admin(request: Request) -> dict[str, Any]:
+        user = require_auth_session(request)
+        if user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="Administrator role required")
+        return user
 
     def require_auth_session(request: Request) -> dict[str, Any]:
         token = request.cookies.get(AUTH_COOKIE)
@@ -105,49 +148,122 @@ if FASTAPI_AVAILABLE:
         request.state.auth_token = token
         return user
 
+    def login_origin_is_allowed(origin: Optional[str]) -> bool:
+        if not origin:
+            return DEVELOPMENT_MODE
+        if origin.rstrip("/") == PUBLIC_ORIGIN:
+            return True
+        if not DEVELOPMENT_ORIGIN_DEFAULTED:
+            return False
+        try:
+            parsed_origin = urlsplit(origin)
+            configured_origin = urlsplit(PUBLIC_ORIGIN)
+            origin_port = parsed_origin.port
+            configured_port = configured_origin.port
+        except ValueError:
+            return False
+        if (
+            parsed_origin.scheme != configured_origin.scheme
+            or origin_port != configured_port
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or parsed_origin.path not in ("", "/")
+            or parsed_origin.query
+            or parsed_origin.fragment
+            or not parsed_origin.hostname
+        ):
+            return False
+        hostname = parsed_origin.hostname.lower()
+        if hostname == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            return False
+
+    def add_security_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; base-uri 'self'; object-src 'none'; "
+            "frame-ancestors 'none'; form-action 'self'"
+        )
+        return response
+
+    @asynccontextmanager
+    async def app_lifespan(_: FastAPI):
+        init_db()
+        yield
+
     app = FastAPI(
         title="AiTM Sentinel - Defensive Detection & Response Platform",
         description="Comprehensive REST API for DeepCytes Fellowship Track H (Adversary-in-the-Middle Phishing Defense)",
         version="2.0.0",
+        lifespan=app_lifespan,
     )
 
     @app.middleware("http")
     async def authentication_and_csrf_middleware(request: Request, call_next):
         path = request.url.path
-        if not DEVELOPMENT_MODE and request.url.scheme != "https":
+        is_loopback_health_probe = False
+        if path == "/api/defense/health" and request.client is not None:
+            try:
+                is_loopback_health_probe = ipaddress.ip_address(
+                    request.client.host
+                ).is_loopback
+            except ValueError:
+                is_loopback_health_probe = False
+        if (
+            not DEVELOPMENT_MODE
+            and request.url.scheme != "https"
+            and not is_loopback_health_probe
+        ):
             from fastapi.responses import RedirectResponse
             target = PUBLIC_ORIGIN + request.url.path
             if request.url.query:
                 target += "?" + request.url.query
-            return RedirectResponse(target, status_code=308)
+            return add_security_headers(RedirectResponse(target, status_code=308))
         public = path in {"/api/defense/health", "/api/auth/login", "/login"}
         if not public:
             token = request.cookies.get(AUTH_COOKIE)
             user = validate_auth_session(token) if token else None
             if user is None:
                 if path.startswith("/api/"):
-                    return JSONResponse({"detail": "Authentication required"}, status_code=401)
+                    return add_security_headers(
+                        JSONResponse({"detail": "Authentication required"}, status_code=401)
+                    )
                 if path == "/":
                     from fastapi.responses import RedirectResponse
-                    return RedirectResponse("/login", status_code=303)
+                    return add_security_headers(RedirectResponse("/login", status_code=303))
             else:
                 request.state.auth_token = token
                 if request.method not in {"GET", "HEAD", "OPTIONS"}:
                     csrf = request.headers.get(CSRF_HEADER)
                     if not verify_auth_csrf(token, csrf or ""):
-                        return JSONResponse({"detail": "CSRF token missing or invalid"}, status_code=403)
+                        return add_security_headers(
+                            JSONResponse({"detail": "CSRF token missing or invalid"}, status_code=403)
+                        )
         response = await call_next(request)
         if not DEVELOPMENT_MODE and request.url.scheme == "https":
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-        return response
+        return add_security_headers(response)
 
     @app.post("/api/auth/login")
     def login(request: Request, payload: dict[str, Any] = Body(...)) -> JSONResponse:
         origin = request.headers.get("origin")
-        if (not origin and not DEVELOPMENT_MODE) or (origin and origin.rstrip("/") != PUBLIC_ORIGIN):
+        if not login_origin_is_allowed(origin):
             raise HTTPException(status_code=403, detail="Login origin rejected")
         username = payload.get("username")
         password = payload.get("password")
+        if (
+            not isinstance(username, str)
+            or not isinstance(password, str)
+            or len(username) > 254
+            or len(password) > 1024
+        ):
+            raise HTTPException(status_code=422, detail="Invalid username or password")
         source_ip = request.client.host if request.client else "unknown"
         if login_is_throttled(source_ip, username if isinstance(username, str) else "", LOGIN_FAILURE_LIMIT, LOGIN_COOLDOWN_SECONDS):
             raise HTTPException(status_code=401, detail="Invalid username or password")
@@ -208,17 +324,104 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
 
     @app.get("/api/defense/health")
     def health_check() -> dict[str, Any]:
-        """Health check endpoint."""
+        """Check API readiness and availability of the initialized SQLite schema."""
+        required_tables = {
+            "events",
+            "incidents",
+            "sessions",
+            "containment_audit_log",
+            "detection_rules",
+            "auth_users",
+            "auth_sessions",
+            "auth_login_throttle",
+        }
+        required_columns = {
+            "events": {
+                "event_id", "timestamp", "session_id", "user_alias", "scenario",
+                "auth_result", "redirect_count", "redirect_chain", "tls_anomaly",
+                "replay_indicator", "source_ip", "device_id", "severity", "raw_json",
+                "created_at",
+            },
+            "incidents": {
+                "incident_id", "session_id", "title", "severity", "risk_score",
+                "risk_level", "status", "user_alias", "scenario", "signals_json",
+                "formula_breakdown_json", "recommendations_json", "created_at", "updated_at",
+            },
+            "sessions": {
+                "session_id", "user_alias", "client_context", "source_ip", "status",
+                "replay_indicator", "scenario", "created_at", "revoked_at",
+            },
+            "containment_audit_log": {
+                "id", "timestamp", "session_id", "action", "performed_by", "status",
+                "details",
+            },
+            "detection_rules": {
+                "rule_id", "name", "description", "severity", "weight", "enabled",
+                "condition_desc", "last_tested", "threshold",
+            },
+            "auth_users": {
+                "user_id", "username", "password_hash", "role", "created_at", "is_active",
+            },
+            "auth_sessions": {
+                "session_id", "user_id", "token_hash", "csrf_token_hash", "created_at",
+                "expires_at", "revoked_at",
+            },
+            "auth_login_throttle": {
+                "source_key", "username_key", "failures", "window_started", "blocked_until",
+            },
+        }
+        try:
+            conn = get_db_connection(read_only=True)
+            try:
+                available_tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                available_columns = {}
+                for table_name in required_tables & available_tables:
+                    available_columns[table_name] = {
+                        row["name"]
+                        for row in conn.execute(
+                            f'PRAGMA table_info("{table_name}")'
+                        ).fetchall()
+                    }
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise HTTPException(
+                status_code=503, detail="Application database is not ready"
+            ) from exc
+        if (
+            not required_tables.issubset(available_tables)
+            or any(
+                not columns.issubset(available_columns.get(table_name, set()))
+                for table_name, columns in required_columns.items()
+            )
+        ):
+            raise HTTPException(
+                status_code=503, detail="Application database is not ready"
+            )
         return {
             "status": "healthy",
+            "checks": {"database": "ready"},
+            "readiness_scope": (
+                "API response and required SQLite schema only; detection, ingestion, "
+                "incident creation, and containment are not tested"
+            ),
             "platform": "AiTM Sentinel Defensive Platform",
             "fellowship_track": "Track H: Adversary-in-the-Middle (AiTM) Phishing Defense",
             "environment": "ISOLATED_LAB",
             "telemetry_type": "Synthetic & Controlled Relay Telemetry",
-            "module_1": "Complete (Lab Proxy & Event Generation)",
-            "module_2": "Complete (Multi-Signal Detection & Risk Formula R=30D+20C+25S+15E+10A)",
-            "module_3": "Complete (FIDO2/Passkey Defense, Hardening, Containment & API Core)",
-            "module_4": "Frontend Ready (Consumes /api/v1/* endpoints)",
+            "module_1": "Synthetic lab proxy and event-generation components; not tested by this endpoint",
+            "module_2": "Detection and risk-scoring components; behavior not tested by this endpoint",
+            "module_3": (
+                "Authentication, RBAC, and synthetic session-containment components; containment "
+                "is not tested by this endpoint. WebAuthn/FIDO2, DPoP/mTLS, CAE, and "
+                "managed-device integrations are not implemented"
+            ),
+            "module_4": "SOC dashboard and educational training; not tested by this endpoint",
         }
 
     @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth_session)])
@@ -233,70 +436,87 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
     # SCREEN 01: COMMAND CENTRE (/api/v1/dashboard/summary)
     # =========================================================================
 
-    @app.get("/api/v1/dashboard/summary", dependencies=[Depends(require_auth_session)])
-    def get_dashboard_summary() -> dict[str, Any]:
+    @app.get("/api/v1/dashboard/summary")
+    def get_dashboard_summary(
+        current_user: dict[str, Any] = Depends(require_auth_session),
+    ) -> dict[str, Any]:
         """
-        Screen 01: Command Centre summary metrics.
-        Returns active alerts, total events processed, suspicious sessions, revoked sessions,
-        detection breakdown by anomaly type, and recent incidents.
+        Screen 01: Query live SQLite metrics and persisted incident formula signals.
         """
         conn = get_db_connection()
-        c = conn.cursor()
+        try:
+            c = conn.cursor()
+            events_processed = c.execute(
+                "SELECT COUNT(*) FROM events"
+            ).fetchone()[0]
+            active_incidents = c.execute(
+                "SELECT COUNT(*) FROM incidents WHERE status IN ('Open', 'Investigating')"
+            ).fetchone()[0]
+            total_incidents = c.execute(
+                "SELECT COUNT(*) FROM incidents"
+            ).fetchone()[0]
+            suspicious_sessions = c.execute(
+                "SELECT COUNT(DISTINCT session_id) FROM incidents"
+            ).fetchone()[0]
+            contained_sessions = c.execute(
+                "SELECT COUNT(*) FROM sessions WHERE status = 'revoked'"
+            ).fetchone()[0]
+            recent_incidents = [
+                dict(row)
+                for row in c.execute("""
+                    SELECT incident_id, title, severity, risk_score, risk_level, status,
+                           user_alias, scenario, created_at
+                    FROM incidents
+                    ORDER BY created_at DESC LIMIT 6
+                """).fetchall()
+            ]
 
-        # Count events
-        c.execute("SELECT COUNT(*) as cnt FROM events")
-        events_processed = c.fetchone()["cnt"]
+            signal_counts = {signal: 0 for signal in ("D", "C", "S", "E", "A")}
+            signal_incident_count = 0
+            for row in c.execute(
+                "SELECT formula_breakdown_json FROM incidents"
+            ).fetchall():
+                formula = json.loads(row["formula_breakdown_json"])
+                variables = formula.get("variables") if isinstance(formula, dict) else None
+                if not isinstance(variables, dict) or not all(
+                    signal in variables
+                    and type(variables[signal]) in (bool, int)
+                    and variables[signal] in (0, 1)
+                    for signal in signal_counts
+                ):
+                    continue
+                signal_incident_count += 1
+                for signal in signal_counts:
+                    signal_counts[signal] += int(bool(variables[signal]))
+        finally:
+            conn.close()
 
-        # Count incidents by status
-        c.execute("SELECT COUNT(*) as cnt FROM incidents WHERE status = 'Open' OR status = 'Investigating'")
-        active_alerts = c.fetchone()["cnt"]
-
-        # Count total incidents
-        c.execute("SELECT COUNT(*) as cnt FROM incidents")
-        total_incidents = c.fetchone()["cnt"]
-
-        # Count suspicious sessions and revoked sessions
-        c.execute("SELECT COUNT(*) as cnt FROM sessions WHERE replay_indicator = 1 OR status = 'revoked'")
-        suspicious_sessions = c.fetchone()["cnt"]
-
-        c.execute("SELECT COUNT(*) as cnt FROM sessions WHERE status = 'revoked'")
-        revoked_sessions = c.fetchone()["cnt"]
-
-        # Recent incidents
-        c.execute("""
-            SELECT incident_id, title, severity, risk_score, risk_level, status, user_alias, scenario, created_at
-            FROM incidents
-            ORDER BY created_at DESC LIMIT 6
-        """)
-        recent_incidents = [dict(row) for row in c.fetchall()]
-
-        # Detection breakdown from events
-        c.execute("SELECT COUNT(*) as cnt FROM events WHERE tls_anomaly = 1")
-        tls_anomalies = c.fetchone()["cnt"]
-
-        c.execute("SELECT COUNT(*) as cnt FROM events WHERE redirect_count > 3")
-        redirect_anomalies = c.fetchone()["cnt"]
-
-        c.execute("SELECT COUNT(*) as cnt FROM events WHERE replay_indicator = 1")
-        replay_anomalies = c.fetchone()["cnt"]
-
-        conn.close()
+        signal_percentages = {
+            signal: round(count / signal_incident_count * 100, 1)
+            if signal_incident_count
+            else 0
+            for signal, count in signal_counts.items()
+        }
 
         return {
             "environment": "ISOLATED LAB",
+            "current_user": {"role": current_user["role"]},
             "telemetry_source": "Controlled Mock IdP & Synthetic Relay Telemetry",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "summary_cards": {
-                "active_alerts": active_alerts,
+                "active_incidents": active_incidents,
+                "active_alerts": active_incidents,
                 "events_processed": events_processed,
                 "suspicious_sessions": suspicious_sessions,
-                "revoked_sessions": revoked_sessions,
+                "contained_sessions": contained_sessions,
+                "revoked_sessions": contained_sessions,
                 "total_incidents": total_incidents,
             },
             "detection_breakdown": {
-                "domain_tls_anomalies": tls_anomalies,
-                "redirect_chain_anomalies": redirect_anomalies,
-                "session_replay_indicators": replay_anomalies,
+                "basis": "incidents_with_stored_formula_variables",
+                "basis_count": signal_incident_count,
+                "counts": signal_counts,
+                "percentages": signal_percentages,
             },
             "recent_incidents": recent_incidents,
         }
@@ -310,7 +530,7 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
         """Screen 02: List all 6 controlled test scenarios."""
         return list_scenarios()
 
-    @app.post("/api/v1/lab/scenarios/{scenario_id}/run", dependencies=[Depends(require_auth_session)])
+    @app.post("/api/v1/lab/scenarios/{scenario_id}/run", dependencies=[Depends(require_operator)])
     def execute_lab_scenario(scenario_id: str) -> dict[str, Any]:
         """
         Screen 02: Run a controlled lab scenario end-to-end:
@@ -318,22 +538,31 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
         Logs to SQLite -> Evaluates whether observed matched expected.
         """
         try:
+            if not MODULE2_AVAILABLE or shared_detector is None:
+                raise HTTPException(status_code=503, detail="Detection engine is unavailable")
             return run_lab_scenario(
                 scenario_id=scenario_id,
                 detector=shared_detector,
                 hardening_engine=engine,
-                session_tracker=shared_session_tracker,
+                session_tracker=SessionTracker() if MODULE2_AVAILABLE else None,
                 tls_analyzer=shared_tls_analyzer,
+                rule_configuration=get_detection_rule_configuration(),
             )
         except ValueError as e:
             raise HTTPException(status_code=404, detail=str(e))
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Scenario execution error: {str(e)}")
+        except HTTPException:
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception("Lab scenario execution failed")
+            raise HTTPException(status_code=500, detail="Scenario execution failed")
 
-    @app.post("/api/v1/lab/reset", dependencies=[Depends(require_auth_session)])
+    @app.post("/api/v1/lab/reset", dependencies=[Depends(require_admin)])
     def reset_lab_telemetry() -> dict[str, Any]:
         """Screen 02: Resets isolated lab database to clean baseline."""
-        return reset_test_data()
+        result = reset_test_data()
+        if shared_session_tracker is not None:
+            shared_session_tracker.reset()
+        return result
 
     # =========================================================================
     # SCREEN 03: EVENT EXPLORER (/api/v1/events)
@@ -341,10 +570,10 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
 
     @app.get("/api/v1/events", dependencies=[Depends(require_auth_session)])
     def get_explorer_events(
-        severity: Optional[str] = None,
-        scenario: Optional[str] = None,
-        search: Optional[str] = None,
-        limit: int = 50,
+        severity: Optional[str] = Query(default=None, max_length=32),
+        scenario: Optional[str] = Query(default=None, max_length=128),
+        search: Optional[str] = Query(default=None, max_length=128),
+        limit: int = Query(default=50, ge=1, le=500),
     ) -> list[dict[str, Any]]:
         """
         Screen 03: Event Explorer.
@@ -379,19 +608,30 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
             d = dict(r)
             d["redirect_chain"] = json.loads(d["redirect_chain"]) if d["redirect_chain"] else []
             d["raw_json"] = json.loads(d["raw_json"]) if d["raw_json"] else {}
+            d["signal_provenance"] = get_signal_provenance(d["raw_json"])
             results.append(d)
-
-        # If database is empty, seed from sample_events.json
-        if not results:
-            sample_path = ROOT_DIR / "module1_aitm_poc" / "events" / "sample_events.json"
-            if sample_path.exists():
-                with open(sample_path, "r", encoding="utf-8") as f:
-                    samples = json.load(f)
-                    for s in samples:
-                        record_event(s, severity="High" if s.get("scenario") == "suspicious_simulation" else "Low")
-                return get_explorer_events(severity=severity, scenario=scenario, search=search, limit=limit)
-
         return results
+
+    @app.post("/api/v1/events/ingest", dependencies=[Depends(require_operator)])
+    def ingest_event_endpoint(event: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Validate, detect, score, and persist one synthetic lab event."""
+        try:
+            if not MODULE2_AVAILABLE or shared_detector is None:
+                raise HTTPException(status_code=503, detail="Detection engine is unavailable")
+            return ingest_synthetic_event(
+                event,
+                detector=shared_detector,
+                session_tracker=shared_session_tracker,
+                tls_analyzer=shared_tls_analyzer,
+                hardening_engine=engine,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except HTTPException:
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception("Synthetic event ingestion failed")
+            raise HTTPException(status_code=500, detail="Synthetic event ingestion failed")
 
     # =========================================================================
     # SCREEN 04: INCIDENT INVESTIGATION (/api/v1/incidents/*)
@@ -441,20 +681,39 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
         timeline = []
         for er in event_rows:
             ed = dict(er)
+            raw_event = json.loads(ed["raw_json"]) if ed.get("raw_json") else {}
+            tls_provenance = get_field_provenance(raw_event, "tls_anomaly")
+            replay_provenance = get_field_provenance(raw_event, "replay_indicator")
+            redirect_provenance = get_field_provenance(raw_event, "redirect_count")
+            tls_value = "anomaly indicator" if ed["tls_anomaly"] else "no anomaly flag"
+            replay_value = "indicator supplied" if ed["replay_indicator"] else "no indicator flag"
             timeline.append({
                 "event_id": ed["event_id"],
                 "timestamp": ed["timestamp"],
                 "stage": "Initial Phishing Inbound / Redirect" if ed["redirect_count"] > 1 else "Authentication Sign-in",
-                "details": f"Observed {ed['redirect_count']} hops from {ed['source_ip']} (TLS Anomaly: {bool(ed['tls_anomaly'])})",
-                "raw_event": json.loads(ed["raw_json"]) if ed.get("raw_json") else {},
+                "details": (
+                    f"{redirect_provenance['label']} redirect count: {ed['redirect_count']} hops "
+                    f"from {ed['source_ip']}; {tls_provenance['label']} TLS {tls_value}; "
+                    f"{replay_provenance['label']} replay {replay_value}."
+                ),
+                "signal_provenance": get_signal_provenance(raw_event),
+                "raw_event": raw_event,
             })
 
         # Add simulated replay step to timeline if replay indicator is set
         if incident["signals"].get("replay_indicator"):
+            replay_provenance = incident["formula_breakdown"].get(
+                "formula_signal_provenance", {}
+            ).get("S", {
+                "label": "Unverified replay-related claim; token reuse is not verified"
+            })
             timeline.append({
                 "timestamp": incident["updated_at"],
-                "stage": "Token Replay & Hijack Attempt",
-                "details": f"Synthetic session token reused from divergent external context.",
+                "stage": "Replay-related heuristic",
+                "details": replay_provenance["label"],
+                "signal_provenance": incident["formula_breakdown"].get(
+                    "formula_signal_provenance", {}
+                ).get("S", {"status": "unverified"}),
             })
 
         incident["timeline"] = timeline
@@ -467,17 +726,22 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
         conn.close()
         return incident
 
-    @app.patch("/api/v1/incidents/{incident_id}/status", dependencies=[Depends(require_auth_session)])
+    @app.patch("/api/v1/incidents/{incident_id}/status", dependencies=[Depends(require_operator)])
     def update_incident_status(incident_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Screen 04: Update incident triage status (Open, Investigating, Contained, Resolved)."""
         new_status = payload.get("status")
-        if not new_status:
-            raise HTTPException(status_code=400, detail="Missing 'status' in body.")
+        if not isinstance(new_status, str) or new_status not in {
+            "Open", "Investigating", "Contained", "Resolved"
+        }:
+            raise HTTPException(status_code=422, detail="Invalid incident status")
 
         conn = get_db_connection()
         c = conn.cursor()
         now_iso = datetime.now(timezone.utc).isoformat()
         c.execute("UPDATE incidents SET status = ?, updated_at = ? WHERE incident_id = ?", (new_status, now_iso, incident_id))
+        if c.rowcount == 0:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Incident not found")
         conn.commit()
         conn.close()
         return {"incident_id": incident_id, "new_status": new_status, "updated_at": now_iso}
@@ -501,7 +765,7 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
 ---
 
 ## 1. Executive Summary & Attack Hypothesis
-An Adversary-in-the-Middle (AiTM) reverse proxy attack was detected. The user was lured to an attacker-controlled proxy relay which forwarded the legitimate identity provider sign-in page, harvested a post-authentication session token, and attempted session hijacking.
+The submitted event signals triggered an AiTM investigation hypothesis. This report does not independently verify that a reverse proxy attack occurred, that a session token was harvested, or that token reuse was attempted. Review each signal's provenance below; simulated signals describe synthetic-lab evidence only.
 
 ## 2. Explainable Risk-Scoring Formula Breakdown
 Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
@@ -515,7 +779,10 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
 ## 3. Contributing Signals & Telemetry Evidence
 - Destination Host Anomaly: {signals.get('unexpected_domain', False)}
 - Client TLS / Certificate Anomaly: {signals.get('tls_anomaly', False)}
+- TLS evidence provenance: {fb.get('signal_provenance', {}).get('tls_anomaly', {}).get('label', 'Unverified claim (provenance missing)')}
 - Replay Indicator (Token Bifurcation): {signals.get('replay_indicator', False)}
+- Replay flag provenance: {fb.get('signal_provenance', {}).get('replay_indicator', {}).get('label', 'Unverified claim (provenance missing)')}
+- Formula replay signal provenance: {fb.get('formula_signal_provenance', {}).get('S', {}).get('label', 'Unverified replay-related claim; token reuse is not verified')}
 - Multi-Hop Redirect Loop: {signals.get('redirect_anomaly', False)}
 - Client Context Shift: {signals.get('context_anomaly', False)}
 
@@ -547,16 +814,23 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         conn.close()
         return rows
 
-    @app.post("/api/v1/sessions/{session_id}/revoke", dependencies=[Depends(require_auth_session)])
-    def revoke_session_endpoint(session_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    @app.post("/api/v1/sessions/{session_id}/revoke")
+    def revoke_session_endpoint(
+        session_id: str,
+        actor: dict[str, Any] = Depends(require_operator),
+    ) -> dict[str, Any]:
         """
         Screen 05: Revoke synthetic session token.
         Proves defensive containment: invalidates session in DB and updates incident status.
         """
-        performed_by = payload.get("performed_by", "SOC-Analyst")
-        return revoke_session_db(session_id, performed_by=performed_by)
+        result = revoke_session_db(session_id, performed_by=actor["username"])
+        if result["status"] == "not_found":
+            raise HTTPException(status_code=404, detail="Session not found")
+        if not result["containment_verified"]:
+            raise HTTPException(status_code=409, detail="Session revocation could not be verified")
+        return result
 
-    @app.post("/api/v1/sessions/{session_id}/test_access", dependencies=[Depends(require_auth_session)])
+    @app.post("/api/v1/sessions/{session_id}/test_access", dependencies=[Depends(require_operator)])
     def test_session_access_endpoint(session_id: str) -> dict[str, Any]:
         """
         Screen 05: Attempts a simulated client request with the session_id.
@@ -580,7 +854,7 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
 
     @app.get("/api/v1/rules", dependencies=[Depends(require_auth_session)])
     def get_detection_rules() -> list[dict[str, Any]]:
-        """Screen 06: List all configurable detection rules (DET-001 to DET-005)."""
+        """List stored detection rule settings and their active thresholds."""
         conn = get_db_connection()
         c = conn.cursor()
         c.execute("SELECT * FROM detection_rules ORDER BY rule_id ASC")
@@ -588,19 +862,53 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         conn.close()
         return rows
 
-    @app.patch("/api/v1/rules/{rule_id}", dependencies=[Depends(require_auth_session)])
+    @app.patch("/api/v1/rules/{rule_id}", dependencies=[Depends(require_admin)])
     def update_detection_rule(rule_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """Screen 06: Update detection rule enabled state or weight threshold."""
+        """Update an active rule's enabled state, weight, or supported threshold."""
+        enabled = payload.get("enabled")
+        weight = payload.get("weight")
+        threshold = payload.get("threshold")
+        if not payload or any(key not in {"enabled", "weight", "threshold"} for key in payload):
+            raise HTTPException(status_code=422, detail="Provide enabled, weight, and/or threshold")
+        if "enabled" in payload and not isinstance(enabled, bool):
+            raise HTTPException(status_code=422, detail="'enabled' must be a boolean")
+        if "weight" in payload and (
+            isinstance(weight, bool) or not isinstance(weight, int) or not 0 <= weight <= 100
+        ):
+            raise HTTPException(status_code=422, detail="'weight' must be an integer from 0 to 100")
+        if "threshold" in payload:
+            if isinstance(threshold, bool) or not isinstance(threshold, int):
+                raise HTTPException(status_code=422, detail="'threshold' must be an integer")
+            threshold_bounds = {
+                "DET-002": (0, 20, "elevated redirect-count threshold"),
+                "DET-005": (1, 3600, "rapid source-IP window in seconds"),
+            }
+            if rule_id not in threshold_bounds:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Rule {rule_id} does not support a threshold",
+                )
+            minimum, maximum, meaning = threshold_bounds[rule_id]
+            if not minimum <= threshold <= maximum:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"'threshold' for {rule_id} ({meaning}) must be from {minimum} to {maximum}",
+                )
+
         conn = get_db_connection()
         c = conn.cursor()
 
-        enabled = payload.get("enabled")
-        weight = payload.get("weight")
+        exists = c.execute("SELECT 1 FROM detection_rules WHERE rule_id = ?", (rule_id,)).fetchone()
+        if exists is None:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Detection rule not found")
 
-        if enabled is not None:
+        if "enabled" in payload:
             c.execute("UPDATE detection_rules SET enabled = ?, last_tested = datetime('now') WHERE rule_id = ?", (1 if enabled else 0, rule_id))
-        if weight is not None:
+        if "weight" in payload:
             c.execute("UPDATE detection_rules SET weight = ?, last_tested = datetime('now') WHERE rule_id = ?", (int(weight), rule_id))
+        if "threshold" in payload:
+            c.execute("UPDATE detection_rules SET threshold = ?, last_tested = datetime('now') WHERE rule_id = ?", (threshold, rule_id))
 
         conn.commit()
         c.execute("SELECT * FROM detection_rules WHERE rule_id = ?", (rule_id,))
@@ -612,21 +920,78 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
     # SCREEN 07: SECURITY HARDENING CHECKLIST (/api/v1/hardening/checklist/*)
     # =========================================================================
 
+    checklist_implementation_scope = {
+        "CHK-FIDO2-01": (
+            "Educational only",
+            "No WebAuthn registration or assertion verification is implemented.",
+        ),
+        "CHK-FIDO2-02": (
+            "Planned integration",
+            "No external identity-provider authentication policy is configured.",
+        ),
+        "CHK-TOK-01": (
+            "Educational only",
+            "No DPoP proof validation or mTLS client-certificate integration is implemented.",
+        ),
+        "CHK-CA-01": (
+            "Planned integration",
+            "Local session revocation is not identity-provider CAE integration.",
+        ),
+        "CHK-DEV-01": (
+            "Planned integration",
+            "No managed-device or MDM compliance integration is implemented.",
+        ),
+        "CHK-MON-01": (
+            "Implemented and tested in lab",
+            "Correlation operates on synthetic telemetry; no external SIEM is connected.",
+        ),
+        "CHK-IR-01": (
+            "Implemented and tested in lab",
+            "Local operator-driven session revocation is available; no external automated playbook is integrated.",
+        ),
+        "CHK-TRN-01": (
+            "Implemented and tested in lab",
+            "Local training and quiz are available; this is not identity-control enforcement.",
+        ),
+    }
+
     @app.get("/api/v1/hardening/checklist", dependencies=[Depends(require_auth_session)])
     def get_hardening_checklist_db() -> list[dict[str, Any]]:
-        """Screen 07: Retrieve the machine-readable CISA / NIST hardening checklist."""
+        """Return checklist records plus application implementation scope."""
         conn = get_db_connection()
         c = conn.cursor()
         c.execute("SELECT * FROM hardening_checklist_items ORDER BY item_id ASC")
         rows = [dict(r) for r in c.fetchall()]
         conn.close()
-        return rows
+        scoped_rows = []
+        for row in rows:
+            scope_label, scope_detail = checklist_implementation_scope.get(
+                row["item_id"],
+                ("Unclassified", "Implementation scope has not been assessed."),
+            )
+            scoped_rows.append({
+                **row,
+                "implementation_scope": {
+                    "label": scope_label,
+                    "detail": scope_detail,
+                },
+            })
+        return scoped_rows
 
-    @app.patch("/api/v1/hardening/checklist/{item_id}", dependencies=[Depends(require_auth_session)])
+    @app.patch("/api/v1/hardening/checklist/{item_id}", dependencies=[Depends(require_admin)])
     def update_checklist_item_status(item_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Screen 07: Update checklist item status ('Not assessed', 'In progress', 'Verified', 'Not applicable')."""
         new_status = payload.get("status")
         notes = payload.get("notes")
+        valid_statuses = {"Not assessed", "In progress", "Verified", "Not applicable"}
+        if new_status is not None and (
+            not isinstance(new_status, str) or new_status not in valid_statuses
+        ):
+            raise HTTPException(status_code=422, detail="Invalid checklist status")
+        if notes is not None and (not isinstance(notes, str) or len(notes) > 2000):
+            raise HTTPException(status_code=422, detail="'notes' must be a string of at most 2000 characters")
+        if new_status is None and notes is None:
+            raise HTTPException(status_code=422, detail="Provide status and/or notes")
 
         conn = get_db_connection()
         c = conn.cursor()
@@ -639,6 +1004,9 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         elif notes is not None:
             c.execute("UPDATE hardening_checklist_items SET notes = ?, last_reviewed = ? WHERE item_id = ?", (notes, now_iso, item_id))
 
+        if c.rowcount == 0:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Checklist item not found")
         conn.commit()
         c.execute("SELECT * FROM hardening_checklist_items WHERE item_id = ?", (item_id,))
         updated = dict(c.fetchone())
@@ -668,6 +1036,86 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
             "passing_threshold_pct": 75.0,
         }
 
+    def _log_quiz_verification_diagnostics(
+        answers: Any, result: dict[str, Any]
+    ) -> None:
+        if not DEVELOPMENT_MODE:
+            return
+
+        logger = logging.getLogger("uvicorn.error")
+        missing = object()
+
+        def safe_question_id(value: Any) -> str:
+            if not isinstance(value, str):
+                return "<redacted-id>"
+            candidate = value.upper()
+            suffix = candidate[1:] if candidate.startswith("Q") else ""
+            if suffix.startswith(("-", "_")):
+                suffix = suffix[1:]
+            return value if suffix.isdigit() and 1 <= len(suffix) <= 3 else "<redacted-id>"
+
+        def safe_submitted_index(value: Any) -> Any:
+            if type(value) is bool:
+                return "<boolean>"
+            if type(value) is int:
+                return value if 0 <= value <= 3 else "<out-of-range>"
+            if type(value) is float:
+                return value if value == value and 0 <= value <= 3 else "<out-of-range>"
+            if type(value) is str and value in {
+                "A", "B", "C", "D", "a", "b", "c", "d", "0", "1", "2", "3"
+            }:
+                return value
+            if value is None:
+                return "<null>"
+            return "<redacted>"
+
+        received_ids = (
+            [safe_question_id(question_id) for question_id in answers]
+            if isinstance(answers, dict)
+            else []
+        )
+        logger.info(
+            "quiz_diagnostic received_question_ids=%s answers_type=%s",
+            received_ids,
+            type(answers).__name__,
+        )
+
+        if isinstance(answers, dict):
+            for question_id, value in answers.items():
+                logger.info(
+                    "quiz_diagnostic received_answer question_id=%s value_type=%s submitted_index=%s",
+                    safe_question_id(question_id),
+                    type(value).__name__,
+                    safe_submitted_index(value),
+                )
+
+        for feedback in result["feedback"]:
+            question_id = feedback["question_id"]
+            value = answers.get(question_id, missing) if isinstance(answers, dict) else missing
+            value_type = "missing" if value is missing else type(value).__name__
+            submitted_index = "<missing>" if value is missing else safe_submitted_index(value)
+            expected_index = next(
+                question["correct_index"]
+                for question in QUIZ_QUESTIONS
+                if question["question_id"] == question_id
+            )
+            logger.info(
+                "quiz_diagnostic graded_question question_id=%s submitted_type=%s "
+                "submitted_index=%s expected_index=%s correct=%s",
+                safe_question_id(question_id),
+                value_type,
+                submitted_index,
+                expected_index,
+                feedback["is_correct"],
+            )
+
+        logger.info(
+            "quiz_diagnostic final_score=%s correct_answers=%s total_questions=%s",
+            result["score_percentage"],
+            result["correct_answers"],
+            result["total_questions"],
+        )
+
     @app.post("/api/v1/training/quiz/verify", dependencies=[Depends(require_auth_session)])
     def verify_training_quiz(submission: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """
@@ -676,7 +1124,14 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         Returns score percentage, pass/fail status, and explanation for each question.
         """
         answers = submission.get("answers", {})
-        return evaluate_quiz_submission(answers)
+        if not isinstance(answers, dict):
+            raise HTTPException(status_code=422, detail="'answers' must be an object")
+        try:
+            result = evaluate_quiz_submission(answers)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _log_quiz_verification_diagnostics(answers, result)
+        return result
 
     # =========================================================================
     # BACKWARD-COMPATIBLE PIPELINE & DEFENSE ENDPOINTS
@@ -690,32 +1145,33 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         """
         try:
             if MODULE2_AVAILABLE and shared_detector:
-                detection_result = shared_detector.analyze_event_composite(
+                processing_result = process_synthetic_event(
                     event,
-                    session_tracker=shared_session_tracker,
+                    detector=shared_detector,
+                    # Evaluation is intentionally isolated from ingestion history.
+                    session_tracker=SessionTracker(),
                     tls_analyzer=shared_tls_analyzer,
+                    persist=False,
                 )
             else:
-                detection_result = {
-                    "session_id": event.get("session_id", "MANUAL"),
-                    "risk_score": 0.85 if event.get("scenario") == "suspicious_simulation" else 0.0,
-                    "risk_level": "HIGH" if event.get("scenario") == "suspicious_simulation" else "LOW",
-                    "signals": {
-                        "tls_anomaly": bool(event.get("tls_anomaly")),
-                        "redirect_anomaly": bool(event.get("redirect_count", 0) > 3),
-                        "replay_indicator": bool(event.get("replay_indicator")),
-                    },
-                    "composite_explanation": "Evaluated using heuristic pipeline",
-                }
+                raise HTTPException(status_code=503, detail="Detection engine is unavailable")
 
+            detection_result = processing_result["detection"]
             plan = engine.evaluate_detection(detection_result)
             return {
-                "event": event,
+                "event": processing_result["event"],
                 "detection": detection_result,
+                "risk": processing_result["risk"],
+                "signal_provenance": processing_result["signal_provenance"],
                 "plan": plan.to_dict(),
             }
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        except HTTPException:
+            raise
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid pipeline input")
+        except Exception:
+            logging.getLogger(__name__).exception("Pipeline evaluation failed")
+            raise HTTPException(status_code=500, detail="Pipeline evaluation failed")
 
     @app.post("/api/defense/recommendations", dependencies=[Depends(require_auth_session)])
     def generate_recommendations(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -723,8 +1179,11 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         try:
             plan = engine.evaluate_detection(payload)
             return plan.to_dict()
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid recommendation input")
+        except Exception:
+            logging.getLogger(__name__).exception("Recommendation generation failed")
+            raise HTTPException(status_code=500, detail="Recommendation generation failed")
 
     @app.get("/api/defense/recommendations/{risk_level}", dependencies=[Depends(require_auth_session)])
     def get_recommendations_by_tier(risk_level: str) -> dict[str, Any]:
@@ -766,19 +1225,33 @@ Scoring Formula: `R = 30D + 20C + 25S + 15E + 10A`
         return kb.explain_token_binding()
 
 
-def run_standalone_server(host: str = "127.0.0.1", port: int = 8000) -> None:
+def run_standalone_server(
+    host: Optional[str] = None, port: Optional[int] = None
+) -> None:
     """Run the API server with uvicorn (if installed)."""
     if not FASTAPI_AVAILABLE:
         print("FastAPI is not installed. Use Python functions directly.")
         return
 
     import uvicorn
+    host = host or os.environ.get("AITM_BIND_HOST", "127.0.0.1")
+    port = port or int(os.environ.get("PORT", "8000"))
     print(f"Starting Module 3 Defense & Hardening API at http://{host}:{port}")
     proxy_hosts = os.environ.get("AITM_TRUSTED_PROXY_HOSTS", "")
-    uvicorn.run(app, host=host, port=port, proxy_headers=bool(proxy_hosts),
-                forwarded_allow_ips=proxy_hosts if proxy_hosts else "")
+    trusted_hosts = [entry.strip() for entry in proxy_hosts.split(",") if entry.strip()]
+    if "*" in trusted_hosts:
+        raise RuntimeError("AITM_TRUSTED_PROXY_HOSTS must not trust all forwarded-header sources")
+    try:
+        trusted_networks = [
+            ipaddress.ip_network(trusted_host, strict=False) for trusted_host in trusted_hosts
+        ]
+    except ValueError as exc:
+        raise RuntimeError("AITM_TRUSTED_PROXY_HOSTS must contain only explicit IP addresses or CIDRs") from exc
+    if any(network.prefixlen == 0 for network in trusted_networks):
+        raise RuntimeError("AITM_TRUSTED_PROXY_HOSTS must not trust all forwarded-header sources")
+    uvicorn.run(app, host=host, port=port, proxy_headers=bool(trusted_hosts),
+                forwarded_allow_ips=",".join(trusted_hosts) if trusted_hosts else "")
 
 
 if __name__ == "__main__":
-    init_db()
     run_standalone_server()

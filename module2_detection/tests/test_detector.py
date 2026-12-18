@@ -170,6 +170,43 @@ class TestAiTMDetector(unittest.TestCase):
 
         self.assertIn("REDIRECT_TELEMETRY_DIVERGENCE", result["triggered_rules"])
 
+    def test_revoked_session_claim_without_session_verification_is_not_confirmed(self):
+        event = {
+            "session_id": "SES-REVOKED-ATTEMPT",
+            "redirect_count": 1,
+            "redirect_chain": ["portal.lab.local"],
+            "tls_anomaly": False,
+            "auth_result": "revoked_attempt",
+        }
+
+        result = self.detector.analyze_event(event)
+
+        self.assertEqual(result["verdict"], "benign")
+        self.assertNotIn("REVOKED_SESSION_ACCESS_ATTEMPT", result["triggered_rules"])
+        self.assertEqual(result["revoked_session_access"]["status"], "unverified")
+
+    def test_verified_revoked_session_access_attempt_is_detected(self):
+        event = {
+            "session_id": "SES-REVOKED-ATTEMPT",
+            "redirect_count": 1,
+            "redirect_chain": ["portal.lab.local"],
+            "tls_anomaly": False,
+            "auth_result": "revoked_attempt",
+        }
+
+        result = self.detector.analyze_event(
+            event,
+            revoked_session_verification={
+                "status": "verified",
+                "session_status": "revoked",
+                "label": "Persisted session state verified REVOKED",
+            },
+        )
+
+        self.assertEqual(result["verdict"], "suspicious")
+        self.assertIn("REVOKED_SESSION_ACCESS_ATTEMPT", result["triggered_rules"])
+        self.assertEqual(result["revoked_session_access"]["status"], "verified")
+
     # ---------------------------------------------------------
     # 5. Strict Zero-Shortcut Verification
     # ---------------------------------------------------------
@@ -199,6 +236,43 @@ class TestAiTMDetector(unittest.TestCase):
         self.assertEqual(result_a["risk_score"], result_b["risk_score"])
         self.assertEqual(result_a["triggered_rules"], result_b["triggered_rules"])
         self.assertEqual(result_a["explanation"], result_b["explanation"])
+
+    def test_simulated_tls_indicator_is_not_described_as_observed(self):
+        event = {
+            "session_id": "LAB-SIMULATED-TLS",
+            "redirect_count": 1,
+            "redirect_chain": ["idp.example.com"],
+            "tls_anomaly": True,
+            "replay_indicator": True,
+            "telemetry_provenance": {
+                "transport_protocol": "unknown",
+                "observed_fields": [],
+                "derived_fields": [],
+                "simulated_fields": ["tls_anomaly", "replay_indicator"],
+                "not_observed_fields": [],
+                "replay_basis": "simulated",
+            },
+        }
+
+        result = self.detector.analyze_event(event)
+
+        self.assertIn("TLS_ANOMALY", result["triggered_rules"])
+        self.assertIn("Simulated TLS anomaly indicator", result["explanation"])
+        self.assertEqual(result["signal_provenance"]["tls_anomaly"]["status"], "simulated")
+        self.assertEqual(result["signal_provenance"]["replay_indicator"]["status"], "simulated")
+
+    def test_tls_without_provenance_is_reported_as_unverified(self):
+        event = {
+            "session_id": "LAB-UNVERIFIED-TLS",
+            "redirect_count": 1,
+            "redirect_chain": ["idp.example.com"],
+            "tls_anomaly": True,
+        }
+
+        result = self.detector.analyze_event(event)
+
+        self.assertIn("Unverified claim", result["explanation"])
+        self.assertEqual(result["signal_provenance"]["tls_anomaly"]["status"], "unverified")
 
     # ---------------------------------------------------------
     # 6. Malformed and Invalid Inputs

@@ -137,7 +137,13 @@ class SessionTracker:
 
         return len(expired_ids)
 
-    def correlate_event(self, event: dict[str, Any]) -> dict[str, Any]:
+    def correlate_event(
+        self,
+        event: dict[str, Any],
+        *,
+        rapid_source_window_seconds: Optional[float] = None,
+        enabled_rules: Optional[set[str]] = None,
+    ) -> dict[str, Any]:
         """
         Analyzes a synthetic authentication event against active session history.
         Returns a dictionary representation of CorrelationResult.
@@ -148,6 +154,22 @@ class SessionTracker:
         """
         if not isinstance(event, dict):
             raise ValueError("event must be a dictionary")
+        if enabled_rules is not None and not enabled_rules <= {"DET-003", "DET-005"}:
+            raise ValueError("enabled_rules may contain only DET-003 and DET-005")
+        detect_session_replay = enabled_rules is None or "DET-003" in enabled_rules
+        detect_context_changes = enabled_rules is None or "DET-005" in enabled_rules
+
+        rapid_window = (
+            self.rapid_source_window_seconds
+            if rapid_source_window_seconds is None
+            else rapid_source_window_seconds
+        )
+        if (
+            isinstance(rapid_window, bool)
+            or not isinstance(rapid_window, (int, float))
+            or rapid_window <= 0
+        ):
+            raise ValueError("rapid_source_window_seconds must be a positive number")
 
         session_id = event.get("session_id")
         if not session_id or not isinstance(session_id, str):
@@ -160,7 +182,10 @@ class SessionTracker:
             if isinstance(raw_token_binding, str)
             else None
         )
-        tb_failed = token_binding_status in ("failed", "key_mismatch")
+        tb_failed = (
+            detect_session_replay
+            and token_binding_status in ("failed", "key_mismatch")
+        )
 
         # 1. Parse and validate timestamp
         raw_ts = event.get("timestamp")
@@ -395,12 +420,12 @@ class SessionTracker:
         prev_platform = predecessor_record.client_platform if predecessor_record else None
         prev_fingerprint = predecessor_record.client_tls_fingerprint if predecessor_record else None
 
-        device_changed = bool(
+        device_changed = detect_context_changes and bool(
             prev_device is not None
             and device_id is not None
             and prev_device != device_id
         )
-        ip_changed = bool(
+        ip_changed = detect_context_changes and bool(
             prev_ip is not None
             and source_ip is not None
             and prev_ip != source_ip
@@ -413,10 +438,10 @@ class SessionTracker:
             )
 
         if ip_changed and delta_seconds is not None:
-            if delta_seconds < self.rapid_source_window_seconds:
+            if delta_seconds < rapid_window:
                 indicators.append("RAPID_SOURCE_IP_CHANGE")
                 reasons.append(
-                    f"source IP changed from '{prev_ip}' to '{source_ip}' within {delta_seconds:.1f}s (< {self.rapid_source_window_seconds:.1f}s threshold)"
+                    f"source IP changed from '{prev_ip}' to '{source_ip}' within {delta_seconds:.1f}s (< {rapid_window:.1f}s threshold)"
                 )
             else:
                 indicators.append("BENIGN_IP_ROAMING_PLAUSIBLE")
@@ -432,19 +457,23 @@ class SessionTracker:
 
         # 7. Evaluate Replay Metadata Transitions
         # A. Datacenter Source Transition: residential/corporate to datacenter ASN
-        if prev_asn in ("residential", "corporate") and asn_type == "datacenter":
+        if (
+            detect_context_changes
+            and prev_asn in ("residential", "corporate")
+            and asn_type == "datacenter"
+        ):
             indicators.append("DATACENTER_SOURCE_TRANSITION")
             reasons.append(
                 f"network origin transitioned from {prev_asn} to hosting/datacenter ASN ({asn_type}) within active session"
             )
 
         # B. Client Platform / TLS Fingerprint Divergence
-        platform_diverged = bool(
+        platform_diverged = detect_context_changes and bool(
             prev_platform is not None
             and client_platform is not None
             and prev_platform != client_platform
         )
-        fingerprint_diverged = bool(
+        fingerprint_diverged = detect_context_changes and bool(
             prev_fingerprint is not None
             and client_tls_fingerprint is not None
             and prev_fingerprint != client_tls_fingerprint
@@ -475,7 +504,7 @@ class SessionTracker:
             token_binding_status=token_binding_status,
         )
         prospective_records = sorted(records + [new_record], key=lambda r: r.timestamp)
-        if len(prospective_records) >= 4:
+        if detect_session_replay and len(prospective_records) >= 4:
             r1, r2, r3, r4 = prospective_records[-4:]
             span = (r4.timestamp - r1.timestamp).total_seconds()
             if 0 <= span <= 120.0:

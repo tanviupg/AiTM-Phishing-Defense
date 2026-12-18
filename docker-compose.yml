@@ -1,13 +1,15 @@
-version: '3.8'
-
 services:
   aitm-defense-platform:
-    build: .
-    container_name: aitm_phishing_defense
+    build:
+      context: .
     ports:
-      - "8000:8000"  # SOC Dashboard & REST API
-      - "5001:5001"  # Mock IdP
-      - "5002:5002"  # AiTM Reverse Proxy
+      - "127.0.0.1:8000:8000"
     environment:
-      - PYTHONUNBUFFERED=1
+      AITM_ENV: ${AITM_ENV:-production}
+      AITM_PUBLIC_ORIGIN: ${AITM_PUBLIC_ORIGIN:-}
+      AITM_TRUSTED_PROXY_HOSTS: ${AITM_TRUSTED_PROXY_HOSTS:-}
+      AITM_BIND_HOST: 0.0.0.0
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./data:/app/data
     restart: unless-stopped

@@ -10,13 +10,14 @@ Implements the 6 core scenarios required for reproducible evaluation:
 """
 
 from typing import Any, Optional
-from datetime import datetime, timezone
-import json
+from datetime import datetime, timezone, timedelta
 
 from module3_hardening.database import (
-    record_event, record_incident, record_session,
-    revoke_session_db, verify_session_access, get_db_connection
+    record_session, revoke_session_db,
+    get_detection_rule_configuration,
 )
+from module2_detection.rule_config import DetectionRuleConfiguration
+from module3_hardening.event_ingestion import process_synthetic_event
 
 LAB_SCENARIOS: list[dict[str, Any]] = [
     {
@@ -53,7 +54,7 @@ LAB_SCENARIOS: list[dict[str, Any]] = [
         "synthetic_user": "bob@lab.local",
         "synthetic_session_id": "SES-LAB-002",
         "expected_verdict": "suspicious",
-        "expected_risk_level": "HIGH",
+        "expected_risk_level": "MEDIUM",
         "expected_alert": "Unexpected identity-provider destination & TLS anomaly",
         "test_event": {
             "session_id": "SES-LAB-002",
@@ -148,9 +149,11 @@ LAB_SCENARIOS: list[dict[str, Any]] = [
         "description": "SOC analyst has executed session revocation containment on SES-LAB-005. Subsequent access attempts using the stolen token are immediately denied.",
         "synthetic_user": "eve@lab.local",
         "synthetic_session_id": "SES-LAB-005",
-        "expected_verdict": "blocked",
-        "expected_risk_level": "CRITICAL",
-        "expected_alert": "Attempted access with revoked session token - HTTP 401 blocked",
+        "expected_verdict": "suspicious",
+        "expected_risk_level": "LOW",
+        "expected_access_status_code": 401,
+        "containment_required": True,
+        "expected_alert": "Revoked session access attempt detected; protected resource returns HTTP 401",
         "test_event": {
             "session_id": "SES-LAB-005",
             "user_alias": "eve@lab.local",
@@ -215,6 +218,8 @@ def list_scenarios() -> list[dict[str, Any]]:
             "synthetic_session_id": s["synthetic_session_id"],
             "expected_verdict": s["expected_verdict"],
             "expected_risk_level": s["expected_risk_level"],
+            "expected_access_status_code": s.get("expected_access_status_code"),
+            "containment_required": s.get("containment_required", False),
             "expected_alert": s["expected_alert"],
         }
         for s in LAB_SCENARIOS
@@ -227,6 +232,7 @@ def run_lab_scenario(
     hardening_engine: Any,
     session_tracker: Optional[Any] = None,
     tls_analyzer: Optional[Any] = None,
+    rule_configuration: Optional[DetectionRuleConfiguration] = None,
 ) -> dict[str, Any]:
     """
     Executes a controlled lab test scenario end-to-end:
@@ -241,100 +247,70 @@ def run_lab_scenario(
     scenario = next((s for s in LAB_SCENARIOS if s["scenario_id"] == scenario_id), None)
     if not scenario:
         raise ValueError(f"Scenario '{scenario_id}' not found in lab catalog.")
+    if detector is None:
+        raise RuntimeError("A Module 2 detector is required to run lab scenarios")
+    rule_configuration = rule_configuration or get_detection_rule_configuration()
 
     session_id = scenario["synthetic_session_id"]
     user_alias = scenario["synthetic_user"]
     event = dict(scenario["test_event"])
     event["timestamp"] = datetime.now(timezone.utc).isoformat()
-
-    # Pre-record session in active state
-    record_session(
-        session_id=session_id,
-        user_alias=user_alias,
-        client_context=event.get("user_agent", "TEST-CLIENT"),
-        source_ip=event.get("source_ip", "127.0.0.1"),
-        scenario=scenario_id,
-        replay_indicator=event.get("replay_indicator", False)
-    )
+    event["telemetry_provenance"] = {
+        "transport_protocol": "unknown",
+        "observed_fields": [],
+        "derived_fields": [],
+        "simulated_fields": list(event),
+        "not_observed_fields": [],
+        "replay_basis": "simulated",
+    }
 
     # If SCN-005 (Access after revocation), explicitly revoke session first
     if scenario_id == "SCN-005":
-        revoke_session_db(session_id, performed_by="Auto-Test-Runner")
-        access_check = verify_session_access(session_id)
-        containment_verified = access_check.get("containment_proven", True)
+        record_session(
+            session_id=session_id,
+            user_alias=user_alias,
+            client_context=event.get("user_agent", "TEST-CLIENT"),
+            source_ip=event.get("source_ip", "127.0.0.1"),
+            scenario=scenario_id,
+            replay_indicator=event.get("replay_indicator", False),
+        )
+        revocation = revoke_session_db(session_id, performed_by="Auto-Test-Runner")
     else:
-        containment_verified = False
+        revocation = None
 
     # Seed prior session in tracker if present
     if session_tracker is not None and "prior_setup_event" in scenario:
-        session_tracker.correlate_event(scenario["prior_setup_event"])
+        prior_event = dict(scenario["prior_setup_event"])
+        age_seconds = 12 if scenario_id == "SCN-004" else 30
+        prior_event["timestamp"] = (
+            datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+            - timedelta(seconds=age_seconds)
+        ).isoformat()
+        session_tracker.correlate_event(prior_event)
 
-    # Run detection
-    if detector is not None:
-        detection = detector.analyze_event_composite(
-            event,
-            session_tracker=session_tracker,
-            tls_analyzer=tls_analyzer
-        )
-    else:
-        detection = {
-            "session_id": session_id,
-            "composite_verdict": scenario["expected_verdict"],
-            "composite_risk_score": 0.85 if scenario["expected_verdict"] == "suspicious" else 0.10,
-            "all_triggered_indicators": [],
-            "composite_explanation": "Evaluated using default detector stub"
-        }
-
-    # Calculate explicit DeepCytes risk formula: R = 30D + 20C + 25S + 15E + 10A
-    # D: unexpected destination domain
-    d_sig = 1 if (
-        "login.microsoftonline.corp-auth-check.invalid" in event.get("destination_host", "")
-        or "reverse-proxy" in event.get("destination_host", "")
-        or "auth-relay" in event.get("destination_host", "")
-        or any(".invalid" in h for h in event.get("redirect_chain", []))
-    ) else 0
-
-    # C: suspicious certificate or TLS metadata
-    c_sig = 1 if (
-        event.get("tls_anomaly") is True
-        or "tls:CERT_HOSTNAME_MISMATCH" in detection.get("all_triggered_indicators", [])
-        or "tls:UNTRUSTED_SELF_SIGNED_CERT" in detection.get("all_triggered_indicators", [])
-    ) else 0
-
-    # S: session replay indicator
-    s_sig = 1 if (
-        event.get("replay_indicator") is True
-        or "session:TOKEN_BINDING_FAILURE" in detection.get("all_triggered_indicators", [])
-        or "session:CONCURRENT_SESSION_BIFURCATION" in detection.get("all_triggered_indicators", [])
-        or scenario_id == "SCN-005"
-    ) else 0
-
-    # E: suspicious redirect sequence
-    e_sig = 1 if (
-        event.get("redirect_count", 0) > 3
-        or "base:SUSPICIOUS_REDIRECT_CYCLE" in detection.get("all_triggered_indicators", [])
-        or "base:HIGH_TRANSITION_COMPLEXITY" in detection.get("all_triggered_indicators", [])
-    ) else 0
-
-    # A: authentication context anomaly
-    a_sig = 1 if (
-        "session:SUSPICIOUS_CONTEXT_MISMATCH" in detection.get("all_triggered_indicators", [])
-        or "session:CLIENT_PLATFORM_DIVERGENCE" in detection.get("all_triggered_indicators", [])
-        or "session:DEVICE_CONTEXT_CHANGED" in detection.get("all_triggered_indicators", [])
-    ) else 0
-
-    formula_r = (30 * d_sig) + (20 * c_sig) + (25 * s_sig) + (15 * e_sig) + (10 * a_sig)
-    risk_level = "CRITICAL" if scenario_id == "SCN-005" else ("HIGH" if formula_r >= 60 else ("MEDIUM" if formula_r >= 30 else "LOW"))
-
-    formula_breakdown = {
-        "formula": "R = 30D + 20C + 25S + 15E + 10A",
-        "variables": {"D": d_sig, "C": c_sig, "S": s_sig, "E": e_sig, "A": a_sig},
-        "weights": {"D": 30, "C": 20, "S": 25, "E": 15, "A": 10},
-        "contributions": {"D": 30 * d_sig, "C": 20 * c_sig, "S": 25 * s_sig, "E": 15 * e_sig, "A": 10 * a_sig},
-        "score_out_of_100": formula_r,
-        "investigation_threshold": 60,
-        "requires_investigation": formula_r >= 60 or scenario_id == "SCN-005"
-    }
+    processing_result = process_synthetic_event(
+        event,
+        detector=detector,
+        session_tracker=session_tracker,
+        tls_analyzer=tls_analyzer,
+        hardening_engine=hardening_engine,
+        rule_configuration=rule_configuration,
+        persist=True,
+    )
+    event = processing_result["event"]
+    detection = processing_result["detection"]
+    formula_breakdown = processing_result["risk"]
+    formula_r = formula_breakdown["score_out_of_100"]
+    risk_level = formula_breakdown["risk_level"]
+    signals = formula_breakdown["variables"]
+    access_check = processing_result["protected_resource"]
+    containment_verified = bool(
+        revocation
+        and revocation.get("containment_verified") is True
+        and access_check
+        and access_check.get("status_code") == 401
+        and access_check.get("containment_proven") is True
+    )
 
     # Generate Module 3 Defense Plan
     detection_payload = {
@@ -342,44 +318,29 @@ def run_lab_scenario(
         "risk_level": risk_level,
         "risk_score": round(formula_r / 100.0, 2),
         "signals": {
-            "unexpected_domain": bool(d_sig),
-            "tls_anomaly": bool(c_sig),
-            "replay_indicator": bool(s_sig),
-            "redirect_anomaly": bool(e_sig),
-            "context_anomaly": bool(a_sig),
+            "unexpected_domain": bool(signals["D"]),
+            "tls_anomaly": bool(signals["C"]),
+            "replay_indicator": bool(signals["S"]),
+            "redirect_anomaly": bool(signals["E"]),
+            "context_anomaly": bool(signals["A"]),
         },
         "triggered_rules": detection.get("all_triggered_indicators", [])
     }
     plan = hardening_engine.evaluate_detection(detection_payload)
 
-    # Persist event to SQLite
-    severity_label = "Critical" if risk_level == "CRITICAL" else ("High" if risk_level == "HIGH" else ("Medium" if risk_level == "MEDIUM" else "Low"))
-    record_event(event, severity=severity_label)
+    incident_id = processing_result["incident_id"]
+    incident_created = incident_id is not None
 
-    # If suspicious or critical, create incident in SQLite
-    incident_id = f"INC-{session_id.replace('SES-', '')}"
-    if risk_level in ("HIGH", "CRITICAL", "MEDIUM") or scenario_id in ("SCN-002", "SCN-003", "SCN-004", "SCN-005"):
-        record_incident({
-            "incident_id": incident_id,
-            "session_id": session_id,
-            "title": f"AiTM Security Alert: {scenario['title']}",
-            "severity": severity_label,
-            "risk_score": formula_r,
-            "risk_level": risk_level,
-            "status": "Contained" if scenario_id == "SCN-005" else "Open",
-            "user_alias": user_alias,
-            "scenario": scenario_id,
-            "signals": detection_payload["signals"],
-            "formula_breakdown": formula_breakdown,
-            "recommendations": plan.primary_recommendations,
-        })
-
-    # Test Passed evaluation:
-    # Passed if observed risk level or verdict matches expected scenario outcome
+    expected_access_status = scenario.get("expected_access_status_code")
+    observed_access_status = access_check.get("status_code") if access_check else None
+    access_outcome_matches = (
+        expected_access_status is None or observed_access_status == expected_access_status
+    )
     test_passed = (
-        (scenario["expected_risk_level"] == risk_level) or
-        (scenario["expected_verdict"] == detection.get("composite_verdict")) or
-        (scenario_id == "SCN-005" and containment_verified)
+        scenario["expected_risk_level"] == risk_level
+        and scenario["expected_verdict"] == detection.get("composite_verdict")
+        and access_outcome_matches
+        and (not scenario.get("containment_required", False) or containment_verified)
     )
 
     return {
@@ -393,16 +354,19 @@ def run_lab_scenario(
         "expected_outcome": {
             "verdict": scenario["expected_verdict"],
             "risk_level": scenario["expected_risk_level"],
+            "protected_resource_status_code": expected_access_status,
+            "containment_expected": scenario.get("containment_required", False),
             "alert": scenario["expected_alert"]
         },
         "observed_outcome": {
-            "verdict": detection.get("composite_verdict", "benign"),
+            "verdict": detection.get("composite_verdict"),
             "risk_level": risk_level,
             "formula_score": formula_r,
             "indicators": detection.get("all_triggered_indicators", []),
-            "containment_proven": containment_verified
+            "containment_proven": containment_verified,
+            "protected_resource_status_code": observed_access_status,
         },
         "formula_scoring": formula_breakdown,
         "defense_plan": plan.to_dict(),
-        "generated_incident_id": incident_id if risk_level in ("HIGH", "CRITICAL", "MEDIUM") else None
+        "generated_incident_id": incident_id if incident_created else None
     }

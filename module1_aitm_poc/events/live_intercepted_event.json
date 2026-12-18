@@ -1,5 +1,5 @@
 {
-  "session_id": "LIVE-LAB_AUTH_SESSION_b",
+  "session_id": "SYNTHETIC-LAB-AUTH-SESSION-B",
   "timestamp": "2026-10-21T17:17:54.366603+00:00",
   "auth_result": "success",
   "redirect_count": 4,
@@ -12,7 +12,25 @@
   "tls_anomaly": true,
   "replay_indicator": true,
   "source_ip": "198.51.100.25",
-  "device_id": "DEVICE-INTERCEPTED",
+  "device_id": "DEVICE-SYNTHETIC-LAB",
   "scenario": "suspicious_simulation",
-  "stolen_token": "LAB_AUTH_SESSION_ba55006ccda4d80bfa40b38e50b2fc2f"
+  "telemetry_provenance": {
+    "transport_protocol": "unknown",
+    "observed_fields": [],
+    "derived_fields": [],
+    "simulated_fields": [
+      "session_id",
+      "timestamp",
+      "auth_result",
+      "redirect_count",
+      "redirect_chain",
+      "tls_anomaly",
+      "replay_indicator",
+      "source_ip",
+      "device_id",
+      "scenario"
+    ],
+    "not_observed_fields": [],
+    "replay_basis": "simulated"
+  }
 }

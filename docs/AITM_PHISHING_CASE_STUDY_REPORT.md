@@ -9,13 +9,11 @@
 
 ## Executive Summary
 
-Traditional phishing attacks rely on static, deceptive web forms designed to mimic legitimate login interfaces. When multi-factor authentication (MFA)—such as SMS one-time passwords (OTP) or mobile authenticator apps—is introduced, conventional credential harvesting collapses because transient one-time passcodes cannot be reused after their short expiration window.
+This repository contains an isolated demonstration using a local mock identity provider, a loopback-only HTTP proxy, synthetic credentials, and disposable synthetic session cookies. It does not connect to a real identity provider, use real credentials or accounts, or provide a production identity-security control.
 
-**Adversary-in-the-Middle (AiTM) phishing** represents a generational leap in social engineering and credential theft. Rather than hosting a static clone of a target website, the threat actor deploys a transparent **reverse proxy** (using platforms such as *Evilginx*, *Modlishka*, or *Muraena*) directly between the victim’s browser and the authentic Identity Provider (IdP) (e.g., Microsoft Entra ID, Google Workspace, Okta). The reverse proxy relays HTTP requests and responses live and in real time.
+The lab demonstrates local authentication, observation of a synthetic cookie issuance, telemetry ingestion, detection of a separately labelled synthetic suspicious event, and revocation of the matching mock session. The integration test presents the resulting synthetic session to the protected mock portal before revocation and verifies access is denied afterward. This validates local session continuity and containment; it is not evidence that the proxy observed attacker replay or detected raw-token reuse. The actual successful login transaction is recorded as observed loopback HTTP telemetry; it does not establish that TLS anomalies or cookie replay were observed by the proxy. Suspicious replay and redirect indicators in generated fixtures are synthetic test inputs. Session revocation is verified against the mock portal, which returns HTTP 401 after revocation.
 
-When the victim completes username/password entry and satisfies their MFA challenge, the authentic IdP issues authenticated **session cookies or OAuth bearer tokens**. The reverse proxy intercepts these session tokens directly from the HTTP transport layer (`Set-Cookie` response headers) and stores them. The threat actor then injects the stolen session cookie into their own browser, completely bypassing the victim's password, MFA factor, and device context.
-
-This report documents the architectural mechanics of AiTM reverse proxies, explains why traditional perimeter blocklists and heuristic page scanners fail to detect them, presents a multi-signal detection framework, and establishes the technical blueprint for **phishing-resistant FIDO2/Passkey and cryptographic token-binding defenses**.
+FIDO2/WebAuthn, passkeys, DPoP, mTLS, CAE, managed-device integration, and TLS certificate inspection are not implemented. The defensive checklist and threat discussion below are educational context, not evidence that these controls are deployed by this project.
 
 ---
 
@@ -46,22 +44,19 @@ Public reporting from Microsoft Threat Intelligence, Mandiant, and the Cybersecu
 
 ---
 
-## 2. Technical Mechanics of Transparent Reverse Proxies
+## 2. This Repository's Local Mock Architecture
 
-### 2.1 Dynamic Request & Response Forwarding
-Unlike traditional credential harvesting forms that execute a simple `POST` request to an attacker script, an AiTM proxy acts as a man-in-the-middle gateway:
+The client, proxy, and mock IdP run on loopback addresses. The proxy accepts requests on `127.0.0.1:5002` and forwards them only to the fixed mock IdP at `http://127.0.0.1:5001`. Both services require explicit isolated-lab configuration and refuse non-loopback binding. The transport is HTTP, not HTTPS.
 
-1. **Client Handshake:** The victim clicks an email phishing link and connects to `https://login.contoso-security.com` (the attacker-controlled proxy).
-2. **Upstream Tunneling:** The proxy terminates the incoming TLS connection and immediately initiates an outbound TLS connection to the genuine authentication service (e.g., `https://login.microsoftonline.com`).
-3. **MIME-Type & String Substitution:** As the genuine HTML, CSS, JavaScript, and JSON payloads travel from the real IdP through the proxy back to the user, the proxy dynamically rewrites canonical domain names within the body text and HTTP headers:
-   $$\text{login.microsoftonline.com} \longrightarrow \text{login.contoso-security.com}$$
-   This ensures that subsequent API calls (such as credential submissions, telemetry beacons, and challenge requests) remain directed through the proxy rather than jumping directly to the authentic host.
-4. **Transparent MFA Relay:** When the real IdP prompts for an SMS OTP, a TOTP authenticator code, or a mobile push prompt, the proxy forwards this exact form to the victim. The victim enters their valid OTP, which the proxy submits upstream within seconds.
-5. **Session Interception:** Upon successful authentication, the genuine service responds with an HTTP `302 Found` or `303 See Other` containing `Set-Cookie` headers with authenticated session tokens (e.g., `ESTSAUTH`, `ESTSAUTHPERSISTENT`, `session_token`). The proxy captures these cookies from the header stream before relaying the redirect to the user.
+The mock IdP authenticates an operator-configured synthetic username and password, checks a configured synthetic six-digit OTP, and issues a disposable HttpOnly session cookie. The proxy relays the local form and MFA requests, observes the mock IdP's `303` response and `Set-Cookie` header, and correlates the cookie to a SHA-256-derived session identifier in the shared SQLite session store. Token values are not written to event fixtures, displayed in the portal, or returned by the loot endpoint.
+
+For the successful MFA response, the event records the observed status-derived redirect count, loopback destination, client IP and user-agent, and mock session identifier. The scenario label and derived device identifier are identified as simulated or derived in telemetry provenance. TLS anomaly and replay are marked not observed for this HTTP issuance transaction. Separately generated suspicious redirect fixtures identify their redirect fields as simulated; they are detection test inputs, not observations from the login exchange.
+
+The live integration test uses disposable credentials, a temporary SQLite database, and a temporary event-output directory. It verifies the local mock session can access the portal before revocation and that the same session is rejected with HTTP 401 afterward. This is a synthetic cookie-handling demonstration only; it is not a connection to a real identity provider or proof of compromise of any real account.
 
 ---
 
-## 3. Why AiTM Evades Classic Anti-Phishing Defenses
+## 3. General Threat Background (Not a Repository Capability)
 
 Traditional email security gateways (SEG), Web Content Filters, and Secure Web Gateways (SWG) rely on three primary defensive paradigms: URL blocklists, domain reputation scoring, and static webpage visual analysis. **AiTM reverse proxies systematically evade all three.**
 
@@ -77,62 +72,33 @@ Traditional authentication methods authenticate the user over whatever channel t
 
 ---
 
-## 4. Multi-Signal Detection Architecture
+## 4. Implemented Detection and Containment
 
-To detect AiTM phishing before session tokens can be abused, security telemetry must be gathered across transport, redirect, and temporal behavioral layers.
+The application evaluates supplied synthetic event fields with database-configurable detection rules, calculates risk using its separate fixed formula (`30D + 20C + 25S + 15E + 10A`), persists event/session records, and creates incidents when its configured detection or investigation criteria are met. Enabled flags gate supported signals, weights scale detector contributions, and supported thresholds tune redirect-count (`DET-002`) and rapid-IP-change (`DET-005`) predicates. The live test distinguishes two kinds of evidence:
 
-### 4.1 Signal 1: Transport & TLS Certificate Telemetry
-Phishing proxies terminate user TLS connections. Inspecting client-reported transport parameters reveals critical anomalies:
-* **Certificate SAN Mismatch:** The presented certificate Subject Alternative Names (SAN) do not match the expected Identity Provider domain (e.g., `*.phish-proxy.com` presented when accessing an IdP service).
-* **Untrusted Intermediate / Self-Signed Roots:** Proxies using rogue or automated staging CAs diverge from enterprise trust roots.
-* **SNI Discrepancies:** Divergence between the client TLS Server Name Indication (SNI) header and the target endpoint host.
+1. **Observed transaction:** the local mock login's actual loopback HTTP redirect and client context. The expected result is benign; TLS anomaly and replay are not observed.
+2. **Simulated suspicious fixture:** a separately labelled synthetic event with simulated redirect-cycle and replay-related fields. It exercises detection and incident persistence while retaining the actual mock session identifier for containment linkage. These fields do not prove raw token reuse.
 
-### 4.2 Signal 2: Redirect-Chain & Hop Traversal Analysis
-Legitimate Single Sign-On typically follows strict canonical patterns (e.g., Service Provider $\rightarrow$ Identity Provider $\rightarrow$ Service Provider). AiTM proxies introduce:
-* **Cyclic Redirect Loops:** Traversing back through intermediary domains (e.g., `SP -> Proxy -> IdP -> Proxy`).
-* **Excessive Redirect Counts:** Traversal counts exceeding standard thresholds ($>3$ hops).
-* **High Transition Complexity:** Traversing multiple distinct organizational entities within a single authentication sequence.
+TLS/certificate analysis consumes telemetry supplied with an event; live TLS or certificate inspection is not implemented. Session/replay indicators are heuristics or synthetic inputs, not token-value correlation. FIDO2/WebAuthn and DPoP/mTLS are not implemented.
 
-### 4.3 Signal 3: Temporal Session Correlation & Replay Signatures
-Tracking authentication context over time enables SOC analysts to spot stolen session cookie replay:
-* **Rapid Multi-IP Alternation:** Identical session tokens presenting requests from two geographically disparate IP addresses within minutes (e.g., user in London and attacker proxy in Frankfurt).
-* **Client Platform Divergence:** A session initiated from Windows 11 / Edge suddenly presenting API calls from Linux / Python within the same session ID.
-* **Token-Binding Cryptographic Failure:** Explicit failure or omission of proof-of-possession binding assertions.
+The integration test authenticates to the protected mock portal using the disposable session, invokes the authenticated containment API, verifies the shared session becomes revoked, and confirms the mock portal rejects subsequent access with HTTP 401. This verifies the mock-session lifecycle only. It does not demonstrate token theft from a real service, real-world attacker access, or enterprise-wide revocation.
 
----
+## 5. Educational Controls and Planned Integrations
 
-## 5. Phishing-Resistant Authentication Hardening
+The following are defense concepts for discussion, not implemented integrations in this repository:
 
-The ultimate defense against Adversary-in-the-Middle attacks is **eliminating shared secrets and relayable bearer tokens entirely**.
+- FIDO2/WebAuthn and passkey enrollment or origin validation.
+- DPoP, mTLS, or other cryptographic sender-constrained token enforcement.
+- Continuous Access Evaluation (CAE) with an external identity provider.
+- Managed-device or MDM compliance evaluation.
+- TLS termination, certificate-chain inspection, SAN validation, or SNI analysis.
+- External identity-provider, tenant, account, or production-session integration.
 
-```
-+------------------------------------------------------------------------------------------+
-| THE FIDO2 / WEBAUTHN ORIGIN-BINDING INVARIANT                                            |
-|                                                                                          |
-| 1. User visits https://login.microsoft.phish-proxy.com (AiTM Proxy)                     |
-| 2. Proxy solicits WebAuthn assertion for rpId: "login.microsoft.com"                     |
-| 3. Browser Kernel executes navigator.credentials.get():                                 |
-|    - Inspects active TLS connection: Host is "login.microsoft.phish-proxy.com"           |
-|    - Generates clientDataJSON: { "origin": "https://login.microsoft.phish-proxy.com" }   |
-| 4. Security Check:                                                                       |
-|    - rpId "login.microsoft.com" is NOT a registrable suffix of "phish-proxy.com"        |
-|    ===> BROWSER REFUSES TO SIGN AND THROWS A SecurityError EXCEPTION!                    |
-|    ===> The authenticator is never touched, and the proxy receives NOTHING.              |
-+------------------------------------------------------------------------------------------+
-```
-
-### 5.1 FIDO2 / WebAuthn & Passkeys (NIST SP 800-63B AAL3)
-* **Mathematical Immunity:** Because authentication signatures are generated over `clientDataJSON` containing the browser-verified origin, signatures produced on an attacker's domain are cryptographically invalid on the genuine domain.
-* **Zero Shared Secrets:** Private keys never leave the hardware Security Key (YubiKey) or Platform TPM / Secure Enclave (Windows Hello / Apple Touch ID).
-
-### 5.2 Cryptographic Token Binding (OAuth 2.0 DPoP — RFC 9449)
-Even if an attacker intercepts an application-layer access token via an HTTP proxy, **Demonstrating Proof-of-Possession (DPoP)** binds the token to a private key generated in the legitimate client's browser storage (IndexedDB / WebCrypto).
-* Every API request requires a newly signed `DPoP` HTTP header containing the request URI, HTTP method, and timestamp.
-* When the threat actor attempts to replay the stolen bearer token from their command-and-control server, the API resource server rejects the request with `401 Unauthorized` because the attacker does not possess the client's non-exportable private key.
+No protection from these controls should be inferred from the lab's simulated checklist or educational material.
 
 ---
 
-## 6. Enterprise Hardening Checklist
+## 6. Example Enterprise Hardening Checklist (Recommendations Only)
 
 | Priority | Category | Control Title | Implementation Action | NIST / CISA Reference |
 |---|---|---|---|---|
@@ -146,6 +112,8 @@ Even if an attacker intercepts an application-layer access token via an HTTP pro
 
 ---
 
-## 7. Conclusion
+## 7. Conclusion and Scope
 
-Adversary-in-the-Middle phishing has rendered classic email blocklists and traditional MFA (SMS, email codes, standard push notifications) obsolete against motivated threat actors. By deploying a comprehensive defensive strategy—combining **multi-signal heuristic detection in the SOC pipeline**, **simulated containment automation**, and **phishing-resistant FIDO2/passkey authentication**—organizations can mathematically eliminate their vulnerability to credential theft and session hijacking.
+The project is an educational, defensive lab for synthetic telemetry and local session containment. It demonstrates a loopback HTTP exchange with a mock IdP, a disposable synthetic session cookie, event evaluation, a simulated suspicious detection fixture, and verified revocation against the mock portal.
+
+No real identity provider is connected. No real credentials or accounts are used. The proxy and mock IdP use loopback HTTP. TLS certificate inspection is not implemented. FIDO2/WebAuthn and DPoP/mTLS are not implemented. The lab demonstrates synthetic session handling and defensive containment, not a production-ready identity security solution.

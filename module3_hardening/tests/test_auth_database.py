@@ -21,6 +21,11 @@ class TestAuthDatabase(unittest.TestCase):
         if self.db_path.exists():
             self.db_path.unlink()
 
+    def test_database_initialization_does_not_seed_an_administrator(self) -> None:
+        with closing(database.get_db_connection()) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM auth_users").fetchone()[0]
+        self.assertEqual(count, 0)
+
     def test_create_account_stores_hash_and_returns_safe_fields(self) -> None:
         user = database.create_auth_user("alice", "correct horse")
         self.assertEqual(user["username"], "alice")
@@ -37,6 +42,12 @@ class TestAuthDatabase(unittest.TestCase):
         database.create_auth_user("alice", "first password")
         with self.assertRaises(ValueError):
             database.create_auth_user("alice", "second password")
+
+    def test_roles_are_explicit_and_unknown_roles_are_rejected(self) -> None:
+        self.assertEqual(database.create_auth_user("operator", "password", role="operator")["role"], "operator")
+        self.assertEqual(database.create_auth_user("administrator", "password", role="admin")["role"], "admin")
+        with self.assertRaisesRegex(ValueError, "role must be"):
+            database.create_auth_user("invalid-role", "password", role="root")
 
     def test_successful_login_returns_safe_information(self) -> None:
         created = database.create_auth_user("alice", "correct horse")

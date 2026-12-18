@@ -21,11 +21,34 @@
     "replay_indicator": "boolean",
     "source_ip": "string",
     "device_id": "string",
-    "scenario": "string"
+    "scenario": "string",
+    "observed_redirect_destinations": "array of loopback HTTP(S) URLs",
+    "telemetry_provenance": "observed/derived/simulated/not-observed field groups"
   },
+  "optional_fields": [
+    "event_id",
+    "user_alias",
+    "user_agent",
+    "destination_host",
+    "token_binding_status",
+    "certificate_telemetry",
+    "observed_tls_host",
+    "asn_type",
+    "client_platform",
+    "client_tls_fingerprint",
+    "observed_redirect_destinations",
+    "telemetry_provenance"
+  ],
   "scenarios": [
     "normal",
-    "suspicious_simulation"
+    "suspicious_simulation",
+    "SCN-001",
+    "SCN-002",
+    "SCN-003",
+    "SCN-004",
+    "SCN-005",
+    "SCN-006"
   ],
-  "purpose": "Shared contract between the simulated event generator and the detection module. Uses synthetic lab data only."
+  "auth_results": ["success", "failure", "revoked_attempt"],
+  "purpose": "Shared contract for synthetic lab events consumed by Modules 1, 2, and 3."
 }

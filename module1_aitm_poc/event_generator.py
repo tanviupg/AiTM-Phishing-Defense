@@ -1,17 +1,16 @@
 import json
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-
+from integration.event_validation import validate_event as validate_shared_event
 
 OUTPUT_DIR = Path(__file__).parent / "events"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def validate_event(event):
-    required_fields = [
-        "session_id",
-        "timestamp",
+SIMULATED_PROVENANCE = {
+    "transport_protocol": "unknown",
+    "observed_fields": [],
+    "derived_fields": [],
+    "simulated_fields": [
         "auth_result",
         "redirect_count",
         "redirect_chain",
@@ -20,28 +19,17 @@ def validate_event(event):
         "source_ip",
         "device_id",
         "scenario",
-    ]
-
-    for field in required_fields:
-        if field not in event:
-            raise ValueError(f"Missing required field: {field}")
-
-    if not isinstance(event["redirect_count"], int) or event["redirect_count"] < 0:
-        raise ValueError("redirect_count must be a non-negative integer")
-
-    if not isinstance(event["redirect_chain"], list):
-        raise ValueError("redirect_chain must be a list")
-
-    if not isinstance(event["tls_anomaly"], bool):
-        raise ValueError("tls_anomaly must be true or false")
-
-    if not isinstance(event["replay_indicator"], bool):
-        raise ValueError("replay_indicator must be true or false")
-
-    return True
+    ],
+    "not_observed_fields": [],
+    "replay_basis": "simulated",
+}
 
 
-def generate_events():
+def validate_event(event):
+    return validate_shared_event(event)
+
+
+def generate_events() -> Path:
     timestamp = datetime.now(timezone.utc).isoformat()
 
     events = [
@@ -55,7 +43,8 @@ def generate_events():
             "replay_indicator": False,
             "source_ip": "192.0.2.10",
             "device_id": "DEVICE-A",
-            "scenario": "normal"
+            "scenario": "normal",
+            "telemetry_provenance": SIMULATED_PROVENANCE,
         },
         {
             "session_id": "LAB-002",
@@ -72,20 +61,24 @@ def generate_events():
             "replay_indicator": True,
             "source_ip": "198.51.100.20",
             "device_id": "DEVICE-B",
-            "scenario": "suspicious_simulation"
+            "scenario": "suspicious_simulation",
+            "telemetry_provenance": SIMULATED_PROVENANCE,
         }
     ]
 
     for event in events:
-            validate_event(event)
+        validate_event(event)
 
-    output_file = OUTPUT_DIR / "sample_events.json"
-    output_file.write_text(json.dumps(events, indent=2), encoding="utf-8")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output_file = OUTPUT_DIR / f"sample_events_{uuid.uuid4().hex}.json"
+    with output_file.open("x", encoding="utf-8") as event_file:
+        json.dump(events, event_file, indent=2)
 
 
 
     print(f"Generated {len(events)} synthetic events.")
     print(f"Saved to: {output_file}")
+    return output_file
 
 
 if __name__ == "__main__":

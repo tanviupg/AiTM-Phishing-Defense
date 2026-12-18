@@ -303,7 +303,7 @@ class HardeningEngine:
                     risk_level=RiskLevel.HIGH,
                     title="Enforce Phishing-Resistant Step-Up Re-Authentication",
                     action="Require the affected user to re-authenticate strictly using a FIDO2 hardware key or platform passkey (Windows Hello / Touch ID).",
-                    rationale="Conventional passwords and SMS/TOTP codes will be relayed again if the user remains on the phishing proxy. Only FIDO2 origin-binding breaks the attack cycle.",
+                    rationale="Conventional passwords and SMS/TOTP codes can be relayed by a phishing proxy. Correctly deployed FIDO2 provides origin-bound resistance to credential relay; revoke existing sessions and investigate post-authentication access separately.",
                     urgency="IMMEDIATE",
                     operator_guidance="Do not allow SMS, email, or standard mobile push fallback during this re-authentication challenge.",
                     automated_remediation_suggested=True,
@@ -446,7 +446,7 @@ class HardeningEngine:
         return selected
 
     def _build_phishing_resistant_strategy(self, risk_level: RiskLevel) -> dict[str, Any]:
-        """Builds a succinct, executive-ready explanation of why FIDO2 resolves this vulnerability."""
+        """Builds an explanation of phishing-resistant authentication and its scope."""
         origin_doc = self.kb.explain_origin_binding()
         token_doc = self.kb.explain_token_binding()
 
@@ -456,16 +456,16 @@ class HardeningEngine:
         elif risk_level == RiskLevel.MEDIUM:
             posture = "Prioritize FIDO2 enrollment for accounts exhibiting anomalous redirect or session telemetry."
         else:
-            posture = "IMMEDIATE MANDATE: Require FIDO2/Passkey authentication to remediate this active session compromise."
+            posture = "Revoke the affected session and investigate access; require phishing-resistant authentication for subsequent sign-ins."
 
         return {
             "recommended_authentication_standard": recommended_auth,
             "nist_assurance_level": "NIST SP 800-63B AAL3",
             "strategic_posture": posture,
             "core_immunity_mechanism": (
-                "FIDO2 WebAuthn authentication assertions are cryptographically bound to the browser's verified "
-                "TLS domain (origin) in clientDataJSON. An AiTM reverse proxy cannot spoof the domain or relay the "
-                "signature to the genuine IdP, rendering reverse-proxy phishing ineffective."
+                "When correctly implemented, WebAuthn associates an assertion with the relying party and browser-verified "
+                "origin, providing strong resistance to classic credential relay. It does not protect an already-issued "
+                "session or a compromised endpoint; revoke affected sessions and investigate post-authentication activity."
             ),
             "origin_binding_summary": origin_doc["executive_summary"],
             "token_binding_summary": token_doc["executive_summary"],

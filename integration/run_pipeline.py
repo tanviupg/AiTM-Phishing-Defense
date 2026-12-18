@@ -2,80 +2,59 @@
 
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-EVENTS_FILE = ROOT_DIR / "module1_aitm_poc" / "events" / "sample_events.json"
+EVENTS_DIRECTORY = ROOT_DIR / "module1_aitm_poc" / "events"
+EVENTS_FILE = EVENTS_DIRECTORY / "sample_events.json"
 SCHEMA_FILE = ROOT_DIR / "integration" / "event_schema.json"
 
 sys.path.insert(0, str(ROOT_DIR))
-sys.path.insert(0, str(ROOT_DIR / "module1_aitm_poc"))
 
-from event_generator import validate_event
+from module2_detection.session_tracker import SessionTracker
+from module2_detection.tls_analyzer import TLSAnalyzer
 from module2_detection.detector import AiTMDetector
 from module3_hardening.recommendation_engine import HardeningEngine
+from module3_hardening.database import init_db
+from module3_hardening.event_ingestion import (
+    EventValidationError,
+    process_synthetic_event,
+)
+from integration.event_validation import validate_event
 
 
 def validate_against_schema(event, schema):
-    """Apply Module 1 validation and the shared integration schema checks."""
-    validate_event(event)
-
-    for field in schema["required_fields"]:
-        if field not in event:
-            raise ValueError(f"Missing required field: {field}")
-
-    for field, field_type in schema["field_types"].items():
-        value = event[field]
-        if field_type == "string":
-            valid = isinstance(value, str)
-        elif field_type == "integer":
-            valid = isinstance(value, int) and not isinstance(value, bool)
-        elif field_type == "boolean":
-            valid = isinstance(value, bool)
-        elif field_type == "array of strings":
-            valid = isinstance(value, list) and all(
-                isinstance(item, str) for item in value
-            )
-        elif field_type == "ISO-8601 datetime":
-            valid = (
-                isinstance(value, str)
-                and len(value) > 10
-                and value[10] in "Tt"
-            )
-            if valid:
-                try:
-                    datetime.fromisoformat(value.replace("Z", "+00:00"))
-                except ValueError:
-                    valid = False
-        else:
-            raise ValueError(f"Unsupported schema type for {field}: {field_type}")
-
-        if not valid:
-            raise ValueError(f"{field} must be {field_type}")
-
-    if event["scenario"] not in schema["scenarios"]:
-        raise ValueError(f"Unknown scenario: {event['scenario']}")
-
-    return True
+    """Validate an event against the shared Modules 1-3 contract."""
+    return validate_event(event, schema)
 
 
-def process_events(events, schema, detector=None, hardening_engine=None):
+def process_events(events, schema, detector=None, hardening_engine=None, persist=False):
     """Validate and process each event without letting invalid records stop the batch."""
     detector = detector or AiTMDetector()
     hardening_engine = hardening_engine or HardeningEngine()
+    session_tracker = SessionTracker()
+    tls_analyzer = TLSAnalyzer()
+    processed = []
 
     for index, event in enumerate(events, start=1):
         fallback_id = f"EVENT-{index}"
         session_id = event.get("session_id", fallback_id) if isinstance(event, dict) else fallback_id
 
         try:
-            validate_against_schema(event, schema)
-        except (ValueError, TypeError, KeyError) as error:
+            result = process_synthetic_event(
+                event,
+                detector=detector,
+                session_tracker=session_tracker,
+                tls_analyzer=tls_analyzer,
+                hardening_engine=hardening_engine,
+                persist=persist,
+                schema=schema,
+            )
+        except EventValidationError as error:
             print(f"INVALID | {session_id} | {error}")
             continue
 
-        detection = detector.analyze_event_composite(event)
+        detection = result["detection"]
         plan = hardening_engine.evaluate_detection(detection)
 
         print(
@@ -86,26 +65,38 @@ def process_events(events, schema, detector=None, hardening_engine=None):
         print("Recommendations:")
         for recommendation in plan.primary_recommendations:
             print(f"  - {recommendation}")
+        processed.append(result)
+    return processed
+
+
+def latest_events_file() -> Path:
+    generated_files = sorted(
+        EVENTS_DIRECTORY.glob("sample_events_*.json"),
+        key=lambda path: (path.stat().st_mtime_ns, path.name),
+    )
+    return generated_files[-1] if generated_files else EVENTS_DIRECTORY / EVENTS_FILE.name
 
 
 def main():
-    if not EVENTS_FILE.exists():
+    init_db()
+    events_file = latest_events_file()
+    if not events_file.exists():
         raise FileNotFoundError(
-            f"Events file not found: {EVENTS_FILE}\n"
+            f"Events file not found: {events_file}\n"
             "Run event_generator.py first."
         )
 
     with SCHEMA_FILE.open(encoding="utf-8") as file:
         schema = json.load(file)
 
-    with EVENTS_FILE.open(encoding="utf-8") as file:
+    with events_file.open(encoding="utf-8") as file:
         events = json.load(file)
 
     if not isinstance(events, list):
         raise ValueError("The events file must contain a JSON list")
 
     print(f"Loaded {len(events)} synthetic events from Module 1.")
-    process_events(events, schema)
+    process_events(events, schema, persist=True)
 
 
 if __name__ == "__main__":

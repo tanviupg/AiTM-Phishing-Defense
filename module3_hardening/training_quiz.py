@@ -23,7 +23,7 @@ To bypass MFA, attackers created **Adversary-in-the-Middle (AiTM)** phishing (us
 1. **The Bait**: Victim receives an email directing them to a lookalike domain (e.g., `login.microsoftonline.corp-auth-check.invalid`).
 2. **The Relay**: An attacker-controlled **Reverse Proxy** sits between your browser and the genuine Microsoft/Google sign-in servers.
 3. **Transparent Proxying**: Every request you make is forwarded to the real identity provider. You see genuine login screens, real branding, and real MFA prompts.
-4. **Session Theft**: Once you approve your MFA, the real identity provider issues a **Session Token / Cookie**. The attacker's proxy steals this session token and uses it immediately to access your account without needing your password or MFA ever again.
+4. **Session Theft**: After successful MFA, the real identity provider may issue a **session token/cookie**. An AiTM proxy that obtains it may use the session to access resources until the session expires, is revoked, or another control blocks access.
         """,
         "key_takeaway": "A correct password, successful MFA approval, and a working login do NOT mean your connection is secure if an attacker is proxying your session."
     },
@@ -51,23 +51,24 @@ To bypass MFA, attackers created **Adversary-in-the-Middle (AiTM)** phishing (us
         "lesson_id": "LES-03",
         "title": "Phishing-Resistant Authentication: Passkeys & FIDO2",
         "category": "Hardening & Prevention",
-        "summary": "Why FIDO2/WebAuthn completely neutralizes AiTM reverse proxies.",
+        "summary": "How WebAuthn origin binding resists credential phishing by AiTM proxies.",
         "content_markdown": """
-### Why Passkeys (FIDO2 / WebAuthn) Cannot Be Phished:
-Unlike passwords or 6-digit OTP codes, FIDO2 passkeys are **cryptographically origin-bound**.
+### How Passkeys (FIDO2 / WebAuthn) Resist Credential Phishing
+Unlike passwords or 6-digit OTP codes, WebAuthn credentials are scoped to a relying party and assertions are associated with the browser's origin.
 
-#### How Origin-Binding Stops AiTM:
-1. Your browser directly inspects the true destination website's domain (`rpId`).
-2. If you are on an attacker's proxy (`evil-login.net`), the browser binds the cryptographic signature to `evil-login.net`.
-3. When the attacker's proxy forwards that signature to the genuine identity provider (`login.microsoftonline.com`), the identity provider detects that the origin signature does not match its domain.
-4. **The authentication is instantly rejected by cryptographic mathematics!**
+#### Why Origin Binding Helps
+1. The browser checks that the requested relying party ID (`rpId`) is valid for the current origin.
+2. A lookalike proxy origin generally cannot obtain an assertion for the legitimate service's relying party ID.
+3. The relying party validates the challenge and origin before accepting an assertion.
+
+When correctly implemented and configured, these checks make WebAuthn strongly resistant to the classic real-time credential-relay flow. They do not eliminate every session-theft, endpoint-compromise, malware, or post-authentication attack, and they do not prevent theft of an already authenticated session by themselves.
 
 #### Emergency Response if You Suspect Compromise:
 - Immediately report the email to your SOC using the "Report Phishing" button.
-- Have the SOC **revoke all active sessions and refresh tokens** immediately.
+- Have the SOC revoke affected sessions and refresh tokens using the identity provider's supported controls.
 - Update credentials and enroll in hardware security keys or passkeys.
         """,
-        "key_takeaway": "FIDO2 passkeys mathematically prevent AiTM phishing by binding authentication to the genuine browser URL origin."
+        "key_takeaway": "Correctly deployed WebAuthn provides strong origin-bound resistance to credential phishing, but does not replace endpoint security or post-authentication session protection."
     }
 ]
 
@@ -110,7 +111,7 @@ QUIZ_QUESTIONS: list[dict[str, Any]] = [
     },
     {
         "question_id": "Q-04",
-        "question": "Which authentication technology mathematically prevents AiTM credential and session theft?",
+        "question": "Which authentication method provides origin-bound resistance to credential phishing?",
         "options": [
             "Longer alphanumeric passwords with special characters",
             "SMS text message verification codes",
@@ -118,7 +119,7 @@ QUIZ_QUESTIONS: list[dict[str, Any]] = [
             "Security questions regarding mother's maiden name"
         ],
         "correct_index": 2,
-        "explanation": "FIDO2 / WebAuthn passkeys bind the cryptographic authentication signature to the exact origin (rpId) in the address bar. The attacker's proxy domain causes an origin mismatch, causing the genuine IdP to reject the login."
+        "explanation": "When correctly implemented, WebAuthn binds an assertion to a relying party and browser origin, making classic real-time credential relay substantially harder. It does not prevent every endpoint compromise or post-authentication session theft."
     },
     {
         "question_id": "Q-05",
@@ -130,31 +131,31 @@ QUIZ_QUESTIONS: list[dict[str, Any]] = [
             "Reboot the corporate domain controller"
         ],
         "correct_index": 1,
-        "explanation": "Revoking the user's active session tokens immediately invalidates the stolen cookie in the attacker's possession, neutralizing their unauthorized access."
+        "explanation": "Revoking affected sessions through the identity provider can invalidate those sessions. The available revocation guarantees depend on the provider and session type."
     },
     {
         "question_id": "Q-06",
-        "question": "What does Cryptographic Token Protection (such as OAuth 2.0 DPoP or mTLS) do to protect sessions?",
+        "question": "How can DPoP or mTLS protect supported OAuth access tokens?",
         "options": [
             "Encrypts the user's hard drive",
-            "Cryptographically binds the session token to the client's private key, making a stolen token useless on the attacker's machine",
+            "Binds a supported access token to a client key that the resource server validates",
             "Forces users to change passwords every 30 days",
             "Prevents users from opening multiple browser tabs"
         ],
         "correct_index": 1,
-        "explanation": "Token binding (Proof of Possession) ensures that even if an attacker steals the session token, they cannot replay it without holding the client's private device key."
+        "explanation": "When correctly implemented, DPoP or mTLS can bind supported OAuth access-token use to a client key that the resource server validates. These controls are not implemented here and do not automatically protect generic session cookies or compromised endpoints."
     },
     {
         "question_id": "Q-07",
         "question": "In the AiTM Sentinel risk formula R = 30D + 20C + 25S + 15E + 10A, what does the variable 'S' represent?",
         "options": [
             "Server downtime indicator",
-            "Session-replay indicator (correlating token reuse from incompatible client/IP contexts)",
+            "A replay-related session signal, such as a configured context or post-revocation indicator",
             "System RAM memory usage",
             "Spam email volume count"
         ],
         "correct_index": 1,
-        "explanation": "S represents the Session-Replay indicator (weight 25), detecting when a synthetic session token is replayed from a divergent context or after revocation."
+        "explanation": "S represents replay-related session signals (weight 25), such as configured session-context or post-revocation indicators. These are heuristic or synthetic signals; the detector does not compare raw token values to prove token reuse."
     },
     {
         "question_id": "Q-08",
@@ -171,12 +172,25 @@ QUIZ_QUESTIONS: list[dict[str, Any]] = [
 ]
 
 
-def evaluate_quiz_submission(answers: dict[str, int]) -> dict[str, Any]:
+def evaluate_quiz_submission(answers: dict[str, Any]) -> dict[str, Any]:
     """
     Evaluates a user's quiz submission.
-    answers: dict mapping question_id -> selected_index (0 to 3)
-    Returns score, percentage, detailed question results, and pass/fail certification status.
+    answers: dict mapping question_id -> selected integer option index
+    Returns score, percentage, answer-free question feedback, and certification status.
     """
+    questions_by_id = {question["question_id"]: question for question in QUIZ_QUESTIONS}
+    for question_id, selected_index in answers.items():
+        if type(selected_index) is not int:
+            raise ValueError("Answer indices must be integers")
+        question = questions_by_id.get(question_id)
+        option_counts = (
+            [len(question["options"])]
+            if question is not None
+            else [len(item["options"]) for item in QUIZ_QUESTIONS]
+        )
+        if not any(0 <= selected_index < option_count for option_count in option_counts):
+            raise ValueError("Answer index is out of range")
+
     total = len(QUIZ_QUESTIONS)
     correct_count = 0
     feedback: list[dict[str, Any]] = []
@@ -192,7 +206,6 @@ def evaluate_quiz_submission(answers: dict[str, int]) -> dict[str, Any]:
             "question_id": qid,
             "question": q["question"],
             "selected_index": chosen,
-            "correct_index": q["correct_index"],
             "is_correct": is_correct,
             "explanation": q["explanation"]
         })

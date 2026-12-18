@@ -1,21 +1,33 @@
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 MODULE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE_DIR))
 
-from event_generator import generate_events, OUTPUT_DIR
+import event_generator
 
 
 class TestEventGenerator(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        generate_events()
-        file_path = OUTPUT_DIR / "sample_events.json"
+        cls.output_dir = tempfile.TemporaryDirectory()
+        cls.output_patch = patch.object(
+            event_generator, "OUTPUT_DIR", Path(cls.output_dir.name)
+        )
+        cls.output_patch.start()
+        file_path = event_generator.generate_events()
         cls.events = json.loads(file_path.read_text(encoding="utf-8"))
+        cls.first_output = file_path
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.output_patch.stop()
+        cls.output_dir.cleanup()
 
     def test_two_events_generated(self):
         self.assertEqual(len(self.events), 2)
@@ -53,6 +65,9 @@ class TestEventGenerator(unittest.TestCase):
                 required_fields.issubset(event.keys()),
                 f"Event {event.get('session_id')} is missing required fields"
             )
+            self.assertEqual(event["telemetry_provenance"]["observed_fields"], [])
+            self.assertIn("tls_anomaly", event["telemetry_provenance"]["simulated_fields"])
+            self.assertIn("replay_indicator", event["telemetry_provenance"]["simulated_fields"])
     
     
     def test_invalid_event_is_rejected(self):
@@ -72,6 +87,15 @@ class TestEventGenerator(unittest.TestCase):
         self.assertTrue(suspicious["tls_anomaly"])
         self.assertTrue(suspicious["replay_indicator"])
         self.assertGreater(suspicious["redirect_count"], 1)
+
+    def test_generation_uses_unique_output_without_overwriting(self):
+        first_content = self.first_output.read_text(encoding="utf-8")
+        second_output = event_generator.generate_events()
+
+        self.assertNotEqual(self.first_output, second_output)
+        self.assertTrue(self.first_output.exists())
+        self.assertEqual(self.first_output.read_text(encoding="utf-8"), first_content)
+        self.assertTrue(second_output.exists())
        
 
 

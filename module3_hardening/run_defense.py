@@ -54,6 +54,24 @@ def run_pipeline() -> None:
     for idx, event in enumerate(events, 1):
         session_id = event.get("session_id", f"EVENT-{idx}")
         scenario = event.get("scenario", "unknown")
+        signal_provenance = {
+            "tls_anomaly": "Unverified claim (provenance missing)",
+            "replay_indicator": "Unverified claim (provenance missing)",
+        }
+        provenance = event.get("telemetry_provenance")
+        if isinstance(provenance, dict):
+            for field, group, label in (
+                ("tls_anomaly", "observed_fields", "Observed (source-reported; not independently verified)"),
+                ("tls_anomaly", "derived_fields", "Derived from supplied context"),
+                ("tls_anomaly", "simulated_fields", "Simulated"),
+                ("tls_anomaly", "not_observed_fields", "Not observed / unavailable"),
+                ("replay_indicator", "observed_fields", "Observed (source-reported; not independently verified)"),
+                ("replay_indicator", "derived_fields", "Derived from supplied context"),
+                ("replay_indicator", "simulated_fields", "Simulated"),
+                ("replay_indicator", "not_observed_fields", "Not observed / unavailable"),
+            ):
+                if field in provenance.get(group, []):
+                    signal_provenance[field] = label
 
         print_separator("-")
         print(f"STEP 1: INGESTION (Module 1) - Session: {session_id} [{scenario}]")
@@ -61,8 +79,8 @@ def run_pipeline() -> None:
         print(f"  Timestamp:       {event.get('timestamp')}")
         print(f"  Redirect Count:  {event.get('redirect_count')}")
         print(f"  Redirect Chain:  {' -> '.join(event.get('redirect_chain', []))}")
-        print(f"  TLS Anomaly:     {event.get('tls_anomaly')}")
-        print(f"  Replay Indic.:   {event.get('replay_indicator')}")
+        print(f"  TLS Anomaly:     {event.get('tls_anomaly')} [{signal_provenance['tls_anomaly']}]")
+        print(f"  Replay Indic.:   {event.get('replay_indicator')} [{signal_provenance['replay_indicator']}]")
         print(f"  Source IP:       {event.get('source_ip')} ({event.get('device_id')})")
 
         # Step 2: Detection via Module 2

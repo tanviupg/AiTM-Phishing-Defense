@@ -270,13 +270,18 @@ class TestCompositeDetector(unittest.TestCase):
             "all_triggered_indicators",
             "composite_explanation",
             "indicators_by_source",
+            "signal_provenance",
+            "revoked_session_access",
         }
         self.assertEqual(set(res.keys()), expected_keys)
+        self.assertEqual(
+            res["signal_provenance"]["tls_anomaly"]["status"], "unverified"
+        )
 
         # 2. Assert sub-dictionary keys
         self.assertEqual(
             set(res["base_detection"].keys()),
-            {"session_id", "verdict", "risk_score", "triggered_rules", "explanation"},
+            {"session_id", "verdict", "risk_score", "triggered_rules", "explanation", "signal_provenance", "revoked_session_access"},
         )
         self.assertIsNotNone(res["session_correlation"])
         self.assertEqual(
