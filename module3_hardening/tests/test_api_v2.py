@@ -215,7 +215,9 @@ def test_dashboard_summary_tracks_persisted_data_and_empty_state():
     assert cards["events_processed"] == 1
     assert cards["active_incidents"] == 1
     assert cards["suspicious_sessions"] == 2
+    assert cards["revoked_sessions"] == 1
     assert cards["contained_sessions"] == 1
+    assert cards["revoked_sessions"] == cards["contained_sessions"]
     assert cards["total_incidents"] == 2
     signals = populated["detection_breakdown"]
     assert signals["basis"] == "incidents_with_stored_formula_variables"

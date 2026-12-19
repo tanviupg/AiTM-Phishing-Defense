@@ -458,7 +458,7 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
             suspicious_sessions = c.execute(
                 "SELECT COUNT(DISTINCT session_id) FROM incidents"
             ).fetchone()[0]
-            contained_sessions = c.execute(
+            revoked_sessions = c.execute(
                 "SELECT COUNT(*) FROM sessions WHERE status = 'revoked'"
             ).fetchone()[0]
             recent_incidents = [
@@ -508,8 +508,8 @@ f.onsubmit=async e=>{e.preventDefault();const d=Object.fromEntries(new FormData(
                 "active_alerts": active_incidents,
                 "events_processed": events_processed,
                 "suspicious_sessions": suspicious_sessions,
-                "contained_sessions": contained_sessions,
-                "revoked_sessions": contained_sessions,
+                "revoked_sessions": revoked_sessions,
+                "contained_sessions": revoked_sessions,
                 "total_incidents": total_incidents,
             },
             "detection_breakdown": {

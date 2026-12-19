@@ -765,7 +765,7 @@
         <div class="metric-card">
           <div class="metric-icon contained">🛡️</div>
           <div class="metric-info">
-            <h4 title="Sessions whose persisted status is revoked.">Contained Sessions</h4>
+            <h4 title="Sessions whose persisted status is revoked.">Revoked Sessions</h4>
             <div id="mRevokedSessions" class="metric-num">Loading...</div>
           </div>
         </div>
@@ -1438,7 +1438,7 @@
               typeof breakdown.percentages[signal] === 'number')) {
           throw new Error('The dashboard response did not contain complete metrics.');
         }
-        for (const key of ['active_incidents', 'events_processed', 'suspicious_sessions', 'contained_sessions']) {
+        for (const key of ['active_incidents', 'events_processed', 'suspicious_sessions', 'revoked_sessions']) {
           if (!isCount(cards[key])) throw new Error(`The dashboard returned an invalid ${key} count.`);
         }
         if (!isCount(breakdown.basis_count)) {
@@ -1449,7 +1449,7 @@
         document.getElementById('mActiveAlerts').textContent = cards.active_incidents;
         document.getElementById('mEventsProcessed').textContent = cards.events_processed;
         document.getElementById('mSuspiciousSessions').textContent = cards.suspicious_sessions;
-        document.getElementById('mRevokedSessions').textContent = cards.contained_sessions;
+        document.getElementById('mRevokedSessions').textContent = cards.revoked_sessions;
         document.getElementById('signalBreakdownBasis').textContent = breakdown.basis_count
           ? `Share of ${breakdown.basis_count} incidents`
           : 'No incidents with recorded formula signals';

@@ -116,6 +116,7 @@ function summaryResponse(eventsProcessed = 27, empty = false) {
       active_incidents: empty ? 0 : 4,
       events_processed: eventsProcessed,
       suspicious_sessions: empty ? 0 : 3,
+      revoked_sessions: empty ? 0 : 2,
       contained_sessions: empty ? 0 : 2
     },
     detection_breakdown: {
